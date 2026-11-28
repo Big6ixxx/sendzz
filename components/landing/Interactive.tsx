@@ -3,7 +3,6 @@
 import {
   animate,
   motion,
-  useAnimate,
   useInView,
   useMotionValue,
   useScroll,
@@ -368,19 +367,17 @@ function SafetyCard({
   stage,
   children,
   delay,
-  shakeRef,
 }: {
   title: React.ReactNode;
   body: string;
   stage: React.ReactNode;
   children: React.ReactNode;
   delay: number;
-  shakeRef?: React.Ref<HTMLDivElement>;
 }) {
   const { ref: tiltRef, style: tiltStyle } = useTilt<HTMLElement>(4);
   return (
     <Reveal delay={delay} className="h-full">
-      <div ref={shakeRef} className="h-full">
+      <div className="h-full">
         <motion.article
           ref={tiltRef}
           style={tiltStyle}
@@ -398,31 +395,28 @@ function SafetyCard({
   );
 }
 
-function FreezeCard() {
-  const [refused, setRefused] = useState(false);
-  const [scope, run] = useAnimate<HTMLDivElement>();
-  const reduce = useMedia(MEDIA.reduce);
+function OwnershipCard() {
+  const [shown, setShown] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
 
   return (
     <SafetyCard
       delay={0}
-      shakeRef={scope}
-      title="We can't freeze it."
-      body="Sendzz is self-custodial. Your account is yours alone, and no one can lock you out of your own money."
-      stage={<span role="status">{refused && <Label text="Refused. Only you can do that." />}</span>}
+      title="You own your keys."
+      body="Your wallets belong to you, built on secure key infrastructure, and Sendzz never sees or stores your private key. EVM and Solana wallets are non-custodial. Opt-in Stellar wallets use a signer you authorize for gasless multi-step transfers, protected by your login and transaction PIN."
+      stage={<span role="status">{shown && <Label text="You do. Sendzz never sees it." />}</span>}
     >
       <button
         type="button"
         className={pill}
         onClick={() => {
-          setRefused(true);
+          setShown(true);
           clearTimeout(timer.current);
-          timer.current = setTimeout(() => setRefused(false), 2600);
-          if (!reduce) run(scope.current, { x: [0, -10, 9, -7, 5, -3, 0] }, { duration: 0.5, ease: "easeOut" });
+          timer.current = setTimeout(() => setShown(false), 2600);
         }}
       >
-        Freeze account
+        Who holds the key?
       </button>
     </SafetyCard>
   );
@@ -459,9 +453,9 @@ function HoldCard() {
   return (
     <SafetyCard
       delay={0.08}
-      title="We can't move it."
-      body="Every payment needs your say-so, signed with your face or fingerprint through a passkey."
-      stage={<span role="status">{state === "approved" && <Label text="Approved by you, and only you." />}</span>}
+      title="You approve every payment."
+      body="Every payment starts with your approval in your own signed-in session, and every one settles on a public ledger anyone can verify."
+      stage={<span role="status">{state === "approved" && <Label text="Approved by you." />}</span>}
     >
       <button
         type="button"
@@ -553,7 +547,7 @@ export function Safety() {
         </h2>
       </Reveal>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <FreezeCard />
+        <OwnershipCard />
         <HoldCard />
         <SplitCard />
       </div>

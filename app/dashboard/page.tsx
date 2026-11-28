@@ -466,7 +466,7 @@ export default function Dashboard() {
                       className="text-[10px] font-bold uppercase tracking-widest"
                       style={{ color: "rgba(248,248,246,0.3)" }}
                     >
-                      Non-Custodial
+                      User-Owned
                     </span>
                     <Tooltip>
                       <TooltipTrigger>
@@ -474,13 +474,13 @@ export default function Dashboard() {
                       </TooltipTrigger>
                       <TooltipContent className="max-w-[280px] text-xs leading-relaxed p-4">
                         <p className="font-bold mb-1 text-accent">
-                          Secure MPC Architecture
+                          Your wallets, your keys
                         </p>
-                        We use multi-party computation (MPC) to ensure your funds
-                        are truly yours. Your keys are split into shares,
-                        meaning no single party—including Sendzz—ever has access
-                        to your full private key. This provides self-custody
-                        with the ease of a traditional login.
+                        Your wallets are created in secure key infrastructure
+                        and Sendzz never sees your private key. EVM and Solana
+                        wallets are non-custodial. Opt-in Stellar wallets use a
+                        delegated signer you authorize, and every Stellar
+                        payment needs your transaction PIN.
                       </TooltipContent>
                     </Tooltip>
                   </div>

@@ -25,8 +25,8 @@ function describeFee({ percent, flat }: CorridorFee) {
 // The fee quoted is the NGN corridor's, the main one; others are priced separately.
 const faqs = (ngnFee: CorridorFee | null) => [
   {
-    q: "Is Sendzz really non-custodial?",
-    a: "Yes. When you sign in, a multi-chain smart account is created for you using MPC and WebAuthn passkeys. Sendzz never stores your private keys, cannot freeze your account and cannot move funds without your authorization.",
+    q: "Is Sendzz non-custodial?",
+    a: "On EVM chains and Solana, yes. Only you can sign and move your funds. Opt-in Stellar wallets are also owned by you and kept in secure key infrastructure, but they need a one-time permission that adds Sendzz as a delegated signer, so we can cover reserves, fees and multi-step USDC operations for you. That means Stellar is not strictly non-custodial. Every Stellar payment still needs your signed-in session and your transaction PIN.",
   },
   {
     q: "What are the verification limits?",

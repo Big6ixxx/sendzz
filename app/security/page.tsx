@@ -22,9 +22,9 @@ export default function SecurityPage() {
       icon: Key,
     },
     {
-      title: 'Non-Custodial Design',
+      title: 'User-Owned Wallets',
       description:
-        "Sendzz uses multi-party computation (MPC) to ensure your funds are truly yours. Your private key is never stored in one place; instead, it's split into multiple shares. This means Sendzz never has access to your assets, giving you full ownership with institutional-grade security.",
+        'Your wallets are created in secure key infrastructure and belong to you. Sendzz never sees or stores your private key. On EVM chains and Solana only you can sign, so Sendzz cannot move your funds. Opt-in Stellar wallets add a delegated signer you authorize, used only for actions you start, and every Stellar payment needs your transaction PIN.',
       icon: ShieldCheck,
     },
     {
@@ -167,10 +167,13 @@ export default function SecurityPage() {
                 Remember Your Responsibilities
               </h4>
               <p className="text-xs text-red-400/60 leading-relaxed max-w-2xl">
-                Sendzz is a self-custodial platform. While we provide
-                best-in-class recovery options, you are ultimately responsible
-                for your account access. Never share your login credentials or
-                recovery phrases with anyone.
+                There is no recovery phrase. Your wallet is tied to your email
+                login, so you can sign back in on any device as long as you can
+                reach your email. Sendzz cannot see your private key and cannot
+                recover a wallet for you, so if you lose access to your email,
+                we cannot restore it. Keep your email account secure, and never
+                share a login code or your PIN with anyone. Sendzz will never
+                ask you for them.
               </p>
             </div>
           </div>

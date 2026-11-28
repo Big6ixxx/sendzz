@@ -24,7 +24,7 @@ export default function PrivacyPage() {
       icon: UserCheck,
     },
     {
-      title: 'Zero Monitoring',
+      title: 'No Advertising or Profiling',
       description:
         'We do not track your transaction content or memo history for advertising or profiling.',
       icon: Shield,

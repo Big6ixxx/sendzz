@@ -26,9 +26,9 @@ import { usePlatformFee } from '@/lib/hooks/usePlatformFee';
 const HELP_FAQS = [
   {
     q: "Is Sendzz non-custodial? What does 'Your Email Is Your Key' mean?",
-    a: "Sendzz is 100% non-custodial. Your email address acts as your key to a non-custodial smart wallet (ERC-4337). Sendzz never holds your private keys and cannot touch or freeze your funds. You have complete control over your money at all times.",
+    a: "Your email signs you in to wallets that belong to you, and Sendzz never sees or stores your private keys. On EVM chains (an ERC-4337 smart wallet) and Solana, only you can sign, so Sendzz cannot move your funds. Opt-in Stellar wallets add a one-time delegated signer you authorize, so we can cover fees and multi-step USDC transfers. That makes Stellar not strictly non-custodial, and every Stellar payment still needs your transaction PIN.",
     icon: Key,
-    badge: "Non-Custodial",
+    badge: "User-Owned",
   },
   {
     q: "How does identity verification (KYC) work, and what are the limits?",

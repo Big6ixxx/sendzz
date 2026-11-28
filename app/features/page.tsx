@@ -53,9 +53,9 @@ export default function FeaturesPage() {
       color: '#fb923c',
     },
     {
-      title: 'Self-Custodial Security',
+      title: 'User-Owned Wallet Security',
       description:
-        'Your keys, your money. Sendzz uses advanced MPC technology to give you full control without the complexity.',
+        'Your wallets belong to you, and Sendzz never sees or stores your private key. EVM and Solana wallets are non-custodial. Opt-in Stellar wallets use a delegated signer you authorize.',
       icon: Shield,
       color: '#a855f7',
     },
