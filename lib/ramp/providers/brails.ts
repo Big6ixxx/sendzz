@@ -232,8 +232,13 @@ const CORRIDORS: Record<string, Corridor> = {
  * both sides support, so a withdrawal settles where the money already is and only bridges when
  * it is spread too thin for any one chain (the consolidation rule in routing, unchanged).
  * Arc is not a Brails chain, and Ethereum L1 is switched off in the app.
+ *
+ * Not Stellar: Brails stopped supporting it and no longer issues Stellar addresses, so Stellar
+ * withdrawals go to Bitnob alone. Leaving it out here is what drops Brails from the Stellar
+ * provider order and refuses a new Brails order on Stellar, even for a user with an address saved
+ * from earlier. Stellar withdrawals Brails already took are still paid out by brails-payout.ts.
  */
-const SETTLEMENT_NETWORKS = ["base", "polygon", "arbitrum", "optimism", "avalanche", "solana", "stellar"];
+const SETTLEMENT_NETWORKS = ["base", "polygon", "arbitrum", "optimism", "avalanche", "solana"];
 
 /**
  * The memo that identifies this user's deposits on Brails' Stellar address.

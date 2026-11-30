@@ -85,6 +85,31 @@ describe('planBatchRoute', () => {
 });
 
 describe('planWithdrawalRoute', () => {
+  // A corridor no Stellar provider serves (Brails dropped Stellar) must still pay a user whose
+  // money is on Stellar: it is bridged to a chain that can settle, never refused or settled there.
+  it('bridges a Stellar balance when no provider for the corridor settles on Stellar', () => {
+    const plan = planWithdrawalRoute('50', { base: 0, stellar: 80 }, { supportedChains: ['base', 'polygon'] });
+    expect(plan.feasible).toBe(false);
+    expect(plan.needsConsolidation).toBe(true);
+    expect(plan.chain).toBe('base');
+  });
+
+  it('bridges a Stellar balance the user picked when the corridor cannot settle on Stellar', () => {
+    const plan = planWithdrawalRoute('50', { base: 0, stellar: 80 }, {
+      supportedChains: ['base', 'polygon'],
+      source: { mode: 'single', chain: 'stellar' },
+    });
+    expect(plan.needsConsolidation).toBe(true);
+    expect(plan.consolidateFrom).toEqual(['stellar']);
+    expect(plan.chain).toBe('base');
+  });
+
+  it('settles on Stellar directly when the corridor can', () => {
+    const plan = planWithdrawalRoute('50', { base: 0, stellar: 80 }, { supportedChains: ['base', 'stellar'] });
+    expect(plan.feasible).toBe(true);
+    expect(plan.chain).toBe('stellar');
+  });
+
   it('picks a single ramp-supported chain that covers the amount', () => {
     const plan = planWithdrawalRoute('50', { base: 90, polygon: 10 });
     expect(plan.feasible).toBe(true);
