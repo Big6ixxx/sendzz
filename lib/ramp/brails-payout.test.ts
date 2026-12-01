@@ -18,6 +18,8 @@ const db = vi.hoisted(() => ({
 const valueAt = (row: Row, path: string) => {
   const m = path.match(/^provider_metadata->brails->>(\w+)$/);
   if (m) return row.provider_metadata?.brails?.[m[1]] ?? null;
+  const top = path.match(/^provider_metadata->>(\w+)$/);
+  if (top) return row.provider_metadata?.[top[1]] ?? null;
   return row[path] ?? null;
 };
 
@@ -88,8 +90,10 @@ vi.mock('@/lib/stellar/privy-wallet', () => ({ ledgerTransaction: async () => ({
 vi.mock('@/lib/supabase/transactions', () => ({ triggerWithdrawalNotifications: async () => {} }));
 vi.mock('@/lib/referrals/accrue', () => ({ accrueReferralEarning: async () => {}, voidReferralEarning: async () => {} }));
 vi.mock('@/lib/referrals/benefits', () => ({ releaseBenefitsForOrder: async () => {} }));
+const chain = vi.hoisted(() => ({ usdcTransfersTo: vi.fn() }));
+vi.mock('@/lib/web3/deposit-scanner', () => chain);
 
-const { onBrailsDeposit, onBrailsPayout, reconcileBrailsPayouts, listUnfundedBrailsWithdrawals, uncreditedFinding } = await import(
+const { onBrailsDeposit, onBrailsPayout, reconcileBrailsPayouts, closeUnfundedBrailsWithdrawals, uncreditedFinding } = await import(
   './brails-payout'
 );
 
@@ -433,18 +437,74 @@ describe('reconcileBrailsPayouts', () => {
   });
 });
 
-describe('listUnfundedBrailsWithdrawals', () => {
-  it('lists a withdrawal with no transaction, and never fails it', async () => {
+describe('closeUnfundedBrailsWithdrawals', () => {
+  const unfunded = () => {
     seed();
     db.rows[0].tx_hash = null;
-    await expect(listUnfundedBrailsWithdrawals()).resolves.toEqual(['brails_1']);
+    db.rows[0].created_at = '2026-11-19T18:59:57Z';
+  };
+
+  it('fails a withdrawal the chain shows was never funded, owing nothing', async () => {
+    unfunded();
+    chain.usdcTransfersTo.mockResolvedValue([]);
+    await expect(closeUnfundedBrailsWithdrawals()).resolves.toEqual({ closed: ['brails_1'], matched: [], review: [], deferred: [] });
+    expect(db.rpcCalls).toEqual(['finalize_withdrawal_failed']);
+    expect(meta().payoutId).toBe('rejected');
+  });
+
+  it('ignores deposits made before the order or already matched to another withdrawal', async () => {
+    unfunded();
+    db.rows.push({ id: 'w0', status: 'completed', provider: 'brails', tx_hash: '0xold' });
+    chain.usdcTransfersTo.mockResolvedValue([
+      { hash: '0xearlier', metadata: { blockTimestamp: '2026-11-01T00:00:00Z' } },
+      { hash: '0xold', metadata: { blockTimestamp: '2026-11-20T00:00:00Z' } },
+    ]);
+    await expect(closeUnfundedBrailsWithdrawals()).resolves.toEqual({ closed: ['brails_1'], matched: [], review: [], deferred: [] });
+  });
+
+  it('records a deposit that plainly is this order\'s, whose hash was never saved', async () => {
+    unfunded();
+    chain.usdcTransfersTo.mockResolvedValue([{ hash: '0xnew', value: 1, metadata: { blockTimestamp: '2026-11-19T19:00:10Z' } }]);
+    await expect(closeUnfundedBrailsWithdrawals()).resolves.toEqual({ closed: [], matched: ['brails_1'], review: [], deferred: [] });
+    expect(db.rows[0].tx_hash).toBe('0xnew');
+    expect(db.rows[0].status).toBe('processing');
+  });
+
+  it('leaves it open when unmatched USDC reached the deposit address but is not plainly this order\'s', async () => {
+    unfunded();
+    // Less than the order, and more than a day later.
+    chain.usdcTransfersTo.mockResolvedValue([{ hash: '0xnew', value: 0.5, metadata: { blockTimestamp: '2026-11-25T00:00:00Z' } }]);
+    await expect(closeUnfundedBrailsWithdrawals()).resolves.toEqual({ closed: [], matched: [], review: ['brails_1'], deferred: [] });
+    expect(db.rpcCalls).toEqual([]);
+    expect(db.rows[0].status).toBe('processing');
+    // Listed once, then left to the admin rather than re-read every run.
+    expect(meta().unfundedReviewAt).toBeTruthy();
+    chain.usdcTransfersTo.mockClear();
+    await expect(closeUnfundedBrailsWithdrawals()).resolves.toEqual({ closed: [], matched: [], review: [], deferred: [] });
+    expect(chain.usdcTransfersTo).not.toHaveBeenCalled();
+  });
+
+  it('treats a hash stored in another case as already taken', async () => {
+    unfunded();
+    db.rows.push({ id: 'w0', status: 'completed', provider: 'brails', tx_hash: '0xABC', provider_metadata: { deposit_address: DEPOSIT_ADDRESS } });
+    chain.usdcTransfersTo.mockResolvedValue([{ hash: '0xabc', value: 1, metadata: { blockTimestamp: '2026-11-19T19:00:10Z' } }]);
+    await expect(closeUnfundedBrailsWithdrawals()).resolves.toEqual({ closed: ['brails_1'], matched: [], review: [], deferred: [] });
+    expect(db.rows[0].tx_hash).toBeNull();
+  });
+
+  it('waits for the next run when the chain lookup fails', async () => {
+    unfunded();
+    chain.usdcTransfersTo.mockRejectedValueOnce(new Error('Alchemy base transfers 503'));
+    await expect(closeUnfundedBrailsWithdrawals()).resolves.toEqual({ closed: [], matched: [], review: [], deferred: [] });
     expect(db.rpcCalls).toEqual([]);
     expect(db.rows[0].status).toBe('processing');
   });
 
-  it('leaves a funded one off the list', async () => {
-    seed();
-    await expect(listUnfundedBrailsWithdrawals()).resolves.toEqual([]);
+  it('fails one on a chain it cannot check, like any order with no hash', async () => {
+    unfunded();
+    db.rows[0].provider_metadata.network = 'solana';
+    chain.usdcTransfersTo.mockResolvedValueOnce(null);
+    await expect(closeUnfundedBrailsWithdrawals()).resolves.toEqual({ closed: ['brails_1'], matched: [], review: [], deferred: [] });
   });
 });
 

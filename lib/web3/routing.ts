@@ -176,6 +176,8 @@ export interface RoutePlan {
 // ── micro-USDC helpers ────────────────────────────────────────────────────────
 
 const MICRO = 1_000_000;
+/** Below this a settlement chain's balance is dust and does not decide where a bridge lands. */
+const MIN_TARGET_BALANCE = 0.01;
 const toMicro = (usdc: number): bigint => BigInt(Math.round((usdc || 0) * MICRO));
 
 /** Format integer micro-USDC back to a trimmed decimal string. */
@@ -411,6 +413,72 @@ export function planExternalSend(
   };
 }
 
+/**
+ * Which networks a consolidation will pull from, and how much from each.
+ *
+ * Pure, and exported, for one reason: the confirmation screen has to tell the user how many
+ * times they will be asked to confirm BEFORE they agree to anything, and each source here
+ * costs exactly one confirmation. Re-deriving that count next to the UI would mean two
+ * implementations of the same greedy walk, and the first time this one changed the promise
+ * shown to the user would quietly become wrong — while still looking right.
+ *
+ * Largest balance first, so the fewest sources are touched: every extra source is another
+ * bridge, another wait, and another thing the user has to confirm.
+ */
+export interface ConsolidationSource {
+  type: 'evm' | 'solana' | 'stellar';
+  chain: SourceChainKey;
+  balance: number;
+  /** How much this source contributes. */
+  take: number;
+}
+
+export function selectConsolidationSources(params: {
+  targetChain: SupportedChain | 'stellar' | 'solana';
+  requiredAmount: string;
+  balances: ChainBalances;
+  solanaBalance?: number;
+  stellarBalance?: number;
+}): ConsolidationSource[] {
+  const { targetChain, requiredAmount, balances, solanaBalance, stellarBalance } = params;
+
+  const required = parseFloat(requiredAmount) || 0;
+  const have = balances[targetChain as keyof typeof balances] ?? 0;
+  // 1% buffer for CCTP fees — the same padding the transfer itself uses, so the preview and
+  // the execution agree about whether one more source is needed.
+  let remaining = (required - have) * 1.01;
+  if (remaining <= 0) return [];
+
+  const candidates: Omit<ConsolidationSource, 'take'>[] = [];
+
+  for (const c of EVM_CHAINS) {
+    if (c !== targetChain && (balances[c] ?? 0) > 0) {
+      candidates.push({ type: 'evm', chain: c, balance: balances[c]! });
+    }
+  }
+  if (targetChain !== 'solana' && (solanaBalance ?? 0) > 0) {
+    candidates.push({ type: 'solana', chain: 'solana', balance: solanaBalance! });
+  }
+  if (targetChain !== 'stellar' && (stellarBalance ?? 0) > 0) {
+    candidates.push({ type: 'stellar', chain: 'stellar', balance: stellarBalance! });
+  }
+
+  // A route we cannot complete is not a source at all — bridging over it would strand the USDC.
+  const usable = candidates.filter((c) => !isUnsupportedBridgePair(c.chain, targetChain));
+  usable.sort((a, b) => b.balance - a.balance);
+
+  const picked: ConsolidationSource[] = [];
+  for (const candidate of usable) {
+    if (remaining <= 0) break;
+    const take = Math.min(candidate.balance, remaining);
+    if (take <= 0) continue;
+    picked.push({ ...candidate, take });
+    remaining -= take;
+  }
+
+  return picked;
+}
+
 // ── withdrawal (fiat off-ramp) routing ─────────────────────────────────────────
 
 export interface WithdrawalRoutePlan {
@@ -448,7 +516,11 @@ export function planWithdrawalRoute(
     source?: SourcePreference;
   } = {},
 ): WithdrawalRoutePlan {
-  const supported = (opts.supportedChains ?? RAMP_NETWORKS) as AllSupportedChain[];
+  // Withdrawals never settle on Stellar, even when a provider lists it: a Stellar balance is
+  // always bridged out, and nothing is bridged onto Stellar.
+  const supported: AllSupportedChain[] = ((opts.supportedChains ?? RAMP_NETWORKS) as AllSupportedChain[]).filter(
+    (c) => c !== 'stellar',
+  );
   const home = opts.homeChain ?? 'base';
 
   const requestedMicro = toMicro(parseFloat(amountUsdc));
@@ -463,7 +535,7 @@ export function planWithdrawalRoute(
     return { feasible: false, needsConsolidation: false, totalAvailable, requested };
   }
 
-  // Rank ALL provider-supported chains (including stellar and solana) by user balance descending (highest balance first).
+  // Rank the provider-supported chains (Solana included, Stellar never) by user balance, highest first.
   const rankedSupportedChains = [...supported].sort((a, b) => {
     const balA = balances[a as keyof typeof balances] ?? 0;
     const balB = balances[b as keyof typeof balances] ?? 0;
@@ -476,7 +548,32 @@ export function planWithdrawalRoute(
   // Pick the highest-balance supported chain to act as consolidation target. Never Solana:
   // consolidation has no Solana wallet to deliver into, and a Stellar leg cannot reach it (see
   // isUnsupportedBridgePair), so bridging there would burn funds no claim can deliver.
-  const targetChain = (rankedSupportedChains.find((c) => c !== 'solana') ??
+  // Prefer a chain the user already holds USDC on (dust aside), so the money ends up in one
+  // place. With nothing on any settlement chain, money moving off Stellar goes to Arbitrum.
+  const balanceOf = (c: SourceChainKey) => balances[c as keyof typeof balances] ?? 0;
+  const candidates = rankedSupportedChains.filter((c) => c !== 'solana');
+  const fundedTarget = candidates.find((c) => balanceOf(c) >= MIN_TARGET_BALANCE);
+  const movingStellar =
+    opts.source?.mode === 'single'
+      ? opts.source.chain === 'stellar'
+      : opts.source?.mode === 'consolidate'
+        ? opts.source.from.includes('stellar')
+        : autoDrawsStellar();
+
+  // Would auto consolidation onto Arbitrum move Stellar? Asked of the same draw the bridge runs.
+  function autoDrawsStellar(): boolean {
+    return selectConsolidationSources({
+      targetChain: 'arbitrum',
+      requiredAmount: String(requested),
+      balances,
+      solanaBalance: balances.solana,
+      stellarBalance: balances.stellar,
+    }).some((s) => s.type === 'stellar');
+  }
+  const stellarFallback = movingStellar && supported.includes('arbitrum') ? 'arbitrum' : undefined;
+  const targetChain = (fundedTarget ??
+    stellarFallback ??
+    candidates[0] ??
     (supported.includes(home) ? home : 'base')) as SupportedChain;
 
   // User override: pay from one chosen chain.

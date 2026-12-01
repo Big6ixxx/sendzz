@@ -51,6 +51,17 @@ function providers(): { primary: RampProvider; fallback: RampProvider } {
 }
 
 /**
+ * The deposit currency list (see Ramp.getOnRampCurrencies), shared for a minute, or for a few
+ * seconds when some corridor could not be checked, so a slow provider is not trusted for long.
+ */
+let onRampListCache: { at: number; ttl: number; list: Promise<{ data: RampCurrencyDetail[] }> } | null = null;
+const onRampAnswerCache = new Map<string, { at: number; open: boolean | null }>();
+const ONRAMP_UNKNOWN_RETRY_MS = 30_000;
+const ONRAMP_LIST_CACHE_MS = 60_000;
+const ONRAMP_LIST_UNSURE_CACHE_MS = 10_000;
+const ONRAMP_PROBE_TIMEOUT_MS = 4_000;
+
+/**
  * A provider's institution list, shared for a minute.
  *
  * The withdraw form loads the merged list, then the KYC gate and the order resolve the bank
@@ -139,6 +150,58 @@ async function withFallback<T>(
     }
   }
   return op(fallback);
+}
+
+/**
+ * Is a deposit of this size quoted right now? `null` when no answer came: the provider failed,
+ * or did not reply within `timeoutMs`.
+ */
+async function probeOnRamp(
+  currency: RampCurrency,
+  amountUsdc: number,
+  timeoutMs?: number,
+  /** Called with the provider's answer whenever it arrives, even after the timeout. */
+  onAnswer?: (open: boolean) => void,
+): Promise<boolean | null> {
+  const amount = Math.max(1, Math.ceil(amountUsdc));
+  let timedOut = false;
+  const ask = withFallback("onRamp", (p) => p.getRates(amount, currency)).then(
+    (rates) => {
+      // A malformed answer is no answer: the probe fails open, never throws.
+      const open = rates?.data ? rates.data.buy != null : null;
+      if (open !== null) {
+        try {
+          onAnswer?.(open);
+        } catch {
+          /* caching is best effort */
+        }
+      }
+      return open;
+    },
+    (err) => {
+      if (timedOut) return null; // already answered "unknown"; a late failure adds nothing
+      // One line, no stack: the provider client has already logged the failing request itself.
+      const status = (err as { status?: number })?.status;
+      console.warn(
+        `[Ramp] ${currency} deposit check (${amountUsdc} USDC) could not get a rate` +
+          `${status ? ` (HTTP ${status})` : ""}`,
+      );
+      return null;
+    },
+  );
+  if (!timeoutMs) return ask;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve(null);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([ask, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function normalizeBankName(s: string): string {
@@ -711,9 +774,50 @@ export const Ramp = {
    * let people pick a corridor that could only fail at order time, after they had entered an
    * amount. Asking by capability returns the list from the provider that would really serve the
    * order.
+   *
+   * Only those taking deposits right now. The provider lists every corridor it serves in either
+   * direction, and most quote withdrawals alone (in November 2026 Paycrest quoted deposits in
+   * NGN and KES only), so the picker was mostly currencies that could only say "paused". Each is
+   * probed at the smallest size, the one most likely to be quoted, and a probe that fails to
+   * answer keeps its currency, as `isOnRampAvailable` does. When none is open the full list is
+   * kept, so the form still says deposits are paused rather than offering nothing.
    */
   getOnRampCurrencies(): Promise<{ data: RampCurrencyDetail[] }> {
-    return withFallback("onRamp", (p) => p.getCurrencies());
+    if (onRampListCache && Date.now() - onRampListCache.at < onRampListCache.ttl) {
+      return onRampListCache.list;
+    }
+    const entry = { at: Date.now(), ttl: ONRAMP_LIST_CACHE_MS, list: null as unknown as Promise<{ data: RampCurrencyDetail[] }> };
+    entry.list = (async () => {
+      const all = await withFallback("onRamp", (p) => p.getCurrencies());
+      // Each corridor's answer is kept on its own, so a rebuild after a failed check asks only
+      // the corridors that failed, not every one again.
+      // A corridor with no answer is asked again only after ONRAMP_UNKNOWN_RETRY_MS, so a
+      // throttled or slow provider is not hit again on every short rebuild.
+      const answers = await Promise.all(
+        all.data.map(async (c) => {
+          const known = onRampAnswerCache.get(c.code);
+          if (known) {
+            const age = Date.now() - known.at;
+            if (known.open !== null && age < ONRAMP_LIST_CACHE_MS) return known.open;
+            if (known.open === null && age < ONRAMP_UNKNOWN_RETRY_MS) return null;
+          }
+          const open = await probeOnRamp(c.code as RampCurrency, 1, ONRAMP_PROBE_TIMEOUT_MS, (late) =>
+            onRampAnswerCache.set(c.code, { at: Date.now(), open: late }),
+          );
+          if (open === null) onRampAnswerCache.set(c.code, { at: Date.now(), open: null });
+          return open;
+        }),
+      );
+      // A corridor that could not be checked is kept, and the list is then trusted only briefly.
+      if (answers.includes(null)) entry.ttl = ONRAMP_LIST_UNSURE_CACHE_MS;
+      const live = all.data.filter((_, i) => answers[i] !== false);
+      return live.length > 0 ? { data: live } : all;
+    })();
+    onRampListCache = entry;
+    entry.list.catch(() => {
+      if (onRampListCache === entry) onRampListCache = null;
+    });
+    return entry.list;
   },
 
   /**
@@ -744,21 +848,11 @@ export const Ramp = {
     currency: RampCurrency,
     amountUsdc = 1,
   ): Promise<boolean> {
-    try {
-      const amount = Math.max(1, Math.ceil(amountUsdc));
-      const rates = await withFallback("onRamp", (p) => p.getRates(amount, currency));
-      return rates.data.buy != null;
-    } catch (err) {
-      // Fail open: a provider we cannot reach is not the same as a corridor that is closed, and
-      // blocking a deposit on our own outage is the worse mistake. One line, no stack: the
-      // provider client has already logged the failing request itself.
-      const status = (err as { status?: number })?.status;
-      console.warn(
-        `[Ramp] ${currency} deposit check (${amountUsdc} USDC) could not get a rate` +
-          `${status ? ` (HTTP ${status})` : ""}; allowing the deposit to proceed`,
-      );
-      return true;
-    }
+    // Fail open: a provider we cannot reach is not the same as a corridor that is closed, and
+    // blocking a deposit on our own outage is the worse mistake.
+    const open = await probeOnRamp(currency, amountUsdc);
+    if (open === null) console.warn(`[Ramp] ${currency} deposit allowed without a rate check`);
+    return open ?? true;
   },
 
   /** Chains the active off-ramp provider can settle on (drives withdrawal routing). */

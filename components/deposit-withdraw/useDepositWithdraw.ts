@@ -127,7 +127,8 @@ export function useDepositWithdraw(
   stellarBalance = 0,
 ) {
   const queryClient = useQueryClient();
-  const { data: currencies } = useCurrencies();
+  // The same list the picker shows, so a deposit never stays on a currency it no longer offers.
+  const { data: currencies } = useCurrencies(type === "deposit" ? "onramp" : "all");
   const [step, setStep] = useState(1);
   const [amount, setAmount] = useState("");
   const [inputMode, setInputMode] = useState<"usdc" | "fiat">("usdc");

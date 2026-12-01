@@ -257,6 +257,7 @@ async function fetchIncomingUsdc(
   address: string,
   fromBlockHex: string,
   apiKey: string,
+  order: 'asc' | 'desc' = 'asc',
 ): Promise<AlchemyTransfer[]> {
   const url = `https://${ALCHEMY_SUBDOMAIN[chain]}.g.alchemy.com/v2/${apiKey}`;
   const out: AlchemyTransfer[] = [];
@@ -266,6 +267,7 @@ async function fetchIncomingUsdc(
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(20_000),
       body: JSON.stringify({
         id: 1,
         jsonrpc: '2.0',
@@ -279,7 +281,7 @@ async function fetchIncomingUsdc(
             category: transferCategories(chain),
             withMetadata: true,
             excludeZeroValue: true,
-            order: 'asc',
+            order,
             maxCount: '0x3e8', // 1000
             ...(pageKey ? { pageKey } : {}),
           },
@@ -305,6 +307,18 @@ async function fetchIncomingUsdc(
     if (!pageKey) break;
   }
   return out;
+}
+
+/**
+ * USDC transfers to `address` on an EVM `chain`, newest first (the newest few thousand on a
+ * busy address), or `null` when the chain cannot be asked here (not an Alchemy chain, or no API
+ * key). Throws when Alchemy fails, so a caller never mistakes "could not look" for "nothing
+ * arrived".
+ */
+export async function usdcTransfersTo(chain: string, address: string): Promise<AlchemyTransfer[] | null> {
+  const apiKey = process.env.NEXT_PUBLIC_ALCHEMY_API_KEY || '';
+  if (!apiKey || !(chain in ALCHEMY_SUBDOMAIN) || !(chain in USDC_ADDRESSES)) return null;
+  return fetchIncomingUsdc(chain as SupportedChain, address, '0x0', apiKey, 'desc');
 }
 
 async function scanEvmChain(

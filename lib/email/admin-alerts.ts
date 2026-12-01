@@ -649,3 +649,73 @@ export async function sendUncreditedDepositAlert(alert: UncreditedDepositAlert):
     return false;
   }
 }
+
+export interface DepositReviewAlert {
+  orderId: string;
+  userEmail: string | null;
+  amountFiat: number | null;
+  currency: string | null;
+  amountUsdc: number | null;
+  /** What Paycrest says about it, e.g. "under_review". */
+  detail: string;
+  createdAt: string;
+}
+
+/**
+ * A fiat deposit still pending two days on with money received at Paycrest: held for review, or
+ * partly paid. Not failed automatically, because its payer did pay, so somebody has to follow it
+ * up with Paycrest. Sent once per deposit (lib/ramp/stale-deposits). Returns whether it went out.
+ */
+export async function sendDepositReviewAlert(alert: DepositReviewAlert): Promise<boolean> {
+  try {
+    const to = parseAdminRecipients(process.env.ADMIN_EMAILS);
+    if (to.length === 0) {
+      console.error(
+        "[AdminAlert] deposit held for review but NO admin recipients configured — set ADMIN_EMAILS. " +
+          `Order ${alert.orderId}.`,
+      );
+      return false;
+    }
+    const fiat = alert.amountFiat != null ? `${alert.amountFiat} ${alert.currency ?? ""}`.trim() : "unknown";
+    const usdc = alert.amountUsdc != null ? `${alert.amountUsdc} USDC` : "unknown";
+    const intro =
+      "This deposit is still pending two days after the order, and Paycrest shows money received for it. " +
+      "It has been left pending rather than failed. Ask Paycrest support to settle or refund it.";
+    const rows: [string, string][] = [
+      ["Order", esc(alert.orderId)],
+      ["User", esc(alert.userEmail ?? "unknown")],
+      ["Amount", esc(`${fiat} for ${usdc}`)],
+      ["Paycrest says", esc(alert.detail)],
+      ["Ordered", esc(alert.createdAt)],
+    ];
+    const html = baseTemplate(
+      statusEmailContent({
+        badge: "Review needed",
+        badgeColor: "#B54708",
+        title: "Deposit held at Paycrest",
+        subtitle: "pending for over two days",
+        intro: esc(intro),
+        rows,
+        mono: ["Order"],
+        button: { href: esc(`${process.env.NEXT_PUBLIC_APP_URL || "https://sendzz.io"}/admin/transactions`), label: "Open transactions" },
+        note: "It confirms by itself if Paycrest settles it. This is the only email about it.",
+      }),
+    );
+    const text = [`DEPOSIT HELD AT PAYCREST: ${fiat}`, ``, intro, ``, ...rows.map(([l, v]) => `${l}: ${v}`)].join("\n");
+    const res = await sendEmail({
+      to,
+      subject: `[Review needed] Deposit of ${fiat} held at Paycrest (order ${alert.orderId})`,
+      html,
+      text,
+    });
+    if (!res.success) {
+      console.error(`[AdminAlert] deposit-review email failed: ${res.error}`);
+      return false;
+    }
+    console.log(`[AdminAlert] deposit-review alert sent to ${to.length} admin(s) for order ${alert.orderId}`);
+    return true;
+  } catch (err) {
+    console.error("[AdminAlert] deposit-review alert threw:", err);
+    return false;
+  }
+}

@@ -94,6 +94,8 @@ export interface PaycrestOrderResponse {
   txHash?: string;
   settlementTxHash?: string;
   transactionHash?: string;
+  /** On-ramp: fiat received so far, as a decimal string ("0" while unpaid). */
+  amountPaid?: string;
   /** On-ramp: "under_review" while the deposit is held for a compliance review. Informational. */
   statusDetail?: string;
   /** On-ramp refunds of a deposit returned to its payer: why. */

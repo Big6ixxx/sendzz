@@ -104,10 +104,88 @@ describe('planWithdrawalRoute', () => {
     expect(plan.chain).toBe('base');
   });
 
-  it('settles on Stellar directly when the corridor can', () => {
+  // Where a Stellar balance is bridged to: the chain the user already holds the most USDC on, so
+  // the money ends up in one place; Arbitrum only when Stellar is all they have.
+  describe('Stellar bridge destination', () => {
+    const corridor = { supportedChains: ['base', 'polygon', 'arbitrum'] as ('base' | 'polygon' | 'arbitrum')[] };
+
+    it('bridges to arbitrum when the money is only on Stellar', () => {
+      const plan = planWithdrawalRoute('1', { base: 0, polygon: 0, arbitrum: 0, stellar: 2.67 }, corridor);
+      expect(plan.needsConsolidation).toBe(true);
+      expect(plan.chain).toBe('arbitrum');
+    });
+
+    it('bridges to the funded chain instead of arbitrum', () => {
+      const plan = planWithdrawalRoute('5', { base: 0, polygon: 1, arbitrum: 0, stellar: 10 }, corridor);
+      expect(plan.chain).toBe('polygon');
+    });
+
+    it('picks the richest funded chain', () => {
+      const plan = planWithdrawalRoute('20', { base: 3, polygon: 1, arbitrum: 2, stellar: 10 }, corridor);
+      expect(plan.chain).toBe('base');
+    });
+
+    it('does the same when the user picks Stellar as the source', () => {
+      const onlyStellar = planWithdrawalRoute('1', { stellar: 5 }, { ...corridor, source: { mode: 'single', chain: 'stellar' } });
+      expect(onlyStellar.consolidateFrom).toEqual(['stellar']);
+      expect(onlyStellar.chain).toBe('arbitrum');
+
+      const withPolygon = planWithdrawalRoute('1', { polygon: 0.5, stellar: 5 }, { ...corridor, source: { mode: 'single', chain: 'stellar' } });
+      expect(withPolygon.chain).toBe('polygon');
+    });
+
+    it('ignores dust when choosing the funded chain', () => {
+      const plan = planWithdrawalRoute('1', { polygon: 0.000001, stellar: 10 }, corridor);
+      expect(plan.chain).toBe('arbitrum');
+    });
+
+    it('leaves Arc withdrawals on their old target when Stellar is not being moved', () => {
+      const fromArc = planWithdrawalRoute('3', { arc: 5, stellar: 0.01 }, {
+        ...corridor,
+        source: { mode: 'single', chain: 'arc' },
+      });
+      expect(fromArc.chain).toBe('base');
+
+      // Auto drains Arc first here, so Arc's rule applies, not Stellar's.
+      const auto = planWithdrawalRoute('3', { arc: 5, stellar: 1 }, corridor);
+      expect(auto.chain).toBe('base');
+    });
+
+    it('counts the bridge buffer when deciding whether Stellar is moved', () => {
+      // Arc alone is 3, but the bridge gathers 3.03, so it reaches Stellar too.
+      const plan = planWithdrawalRoute('3', { arc: 3, stellar: 1 }, corridor);
+      expect(plan.chain).toBe('arbitrum');
+    });
+
+    it('still uses arbitrum when Solana is drained first but Stellar is needed too', () => {
+      const plan = planWithdrawalRoute('25', { solana: 20, stellar: 10 }, corridor);
+      expect(plan.needsConsolidation).toBe(true);
+      expect(plan.chain).toBe('arbitrum');
+    });
+
+    it('never bridges to Solana, even when it holds the most', () => {
+      const plan = planWithdrawalRoute('5', { solana: 50, polygon: 1, stellar: 10 }, {
+        supportedChains: ['base', 'polygon', 'arbitrum', 'solana'],
+        source: { mode: 'single', chain: 'stellar' },
+      });
+      expect(plan.chain).toBe('polygon');
+    });
+  });
+
+  it('never settles on Stellar, even when a provider lists it', () => {
     const plan = planWithdrawalRoute('50', { base: 0, stellar: 80 }, { supportedChains: ['base', 'stellar'] });
-    expect(plan.feasible).toBe(true);
-    expect(plan.chain).toBe('stellar');
+    expect(plan.feasible).toBe(false);
+    expect(plan.needsConsolidation).toBe(true);
+    expect(plan.chain).toBe('base');
+  });
+
+  it('never bridges onto Stellar, even when it holds the most', () => {
+    const plan = planWithdrawalRoute('3', { arc: 5, stellar: 10 }, {
+      supportedChains: ['base', 'stellar'],
+      source: { mode: 'single', chain: 'arc' },
+    });
+    expect(plan.consolidateFrom).toEqual(['arc']);
+    expect(plan.chain).toBe('base');
   });
 
   it('picks a single ramp-supported chain that covers the amount', () => {

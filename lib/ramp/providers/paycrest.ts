@@ -20,6 +20,8 @@ const PAYCREST_CURRENCY_COUNTRY: Record<string, { code: string; name: string }> 
   UGX: { code: "UG", name: "Uganda" },
   TZS: { code: "TZ", name: "Tanzania" },
   GHS: { code: "GH", name: "Ghana" },
+  RWF: { code: "RW", name: "Rwanda" },
+  ZMW: { code: "ZM", name: "Zambia" },
 };
 import type {
   RampCountry,

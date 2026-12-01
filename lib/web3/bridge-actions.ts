@@ -27,7 +27,7 @@ import { getCircleClient, getStandardRpcUrl } from './circle-client';
 import { rpcTransport } from './rpc';
 import { findMintTxHash, isMessageDelivered, MESSAGE_TRANSMITTER_ADDRESS } from './cctp-delivery';
 import { STELLAR_CCTP_FORWARDER } from '../stellar/config';
-import { EVM_CHAINS, isUnsupportedBridgePair, type ChainBalances, type SolanaSource, type SourceChainKey, type StellarSource } from './routing';
+import { selectConsolidationSources, type ChainBalances, type SolanaSource, type StellarSource } from './routing';
 import { toast } from 'sonner';
 
 /**
@@ -983,71 +983,7 @@ export async function bridgeAndDeliver(
   return { burnTxHash, mintTxHash };
 }
 
-/**
- * Which networks a consolidation will pull from, and how much from each.
- *
- * Pure, and exported, for one reason: the confirmation screen has to tell the user how many
- * times they will be asked to confirm BEFORE they agree to anything, and each source here
- * costs exactly one confirmation. Re-deriving that count next to the UI would mean two
- * implementations of the same greedy walk, and the first time this one changed the promise
- * shown to the user would quietly become wrong — while still looking right.
- *
- * Largest balance first, so the fewest sources are touched: every extra source is another
- * bridge, another wait, and another thing the user has to confirm.
- */
-export interface ConsolidationSource {
-  type: 'evm' | 'solana' | 'stellar';
-  chain: SourceChainKey;
-  balance: number;
-  /** How much this source contributes. */
-  take: number;
-}
-
-export function selectConsolidationSources(params: {
-  targetChain: SupportedChain | 'stellar' | 'solana';
-  requiredAmount: string;
-  balances: ChainBalances;
-  solanaBalance?: number;
-  stellarBalance?: number;
-}): ConsolidationSource[] {
-  const { targetChain, requiredAmount, balances, solanaBalance, stellarBalance } = params;
-
-  const required = parseFloat(requiredAmount) || 0;
-  const have = balances[targetChain as keyof typeof balances] ?? 0;
-  // 1% buffer for CCTP fees — the same padding the transfer itself uses, so the preview and
-  // the execution agree about whether one more source is needed.
-  let remaining = (required - have) * 1.01;
-  if (remaining <= 0) return [];
-
-  const candidates: Omit<ConsolidationSource, 'take'>[] = [];
-
-  for (const c of EVM_CHAINS) {
-    if (c !== targetChain && (balances[c] ?? 0) > 0) {
-      candidates.push({ type: 'evm', chain: c, balance: balances[c]! });
-    }
-  }
-  if (targetChain !== 'solana' && (solanaBalance ?? 0) > 0) {
-    candidates.push({ type: 'solana', chain: 'solana', balance: solanaBalance! });
-  }
-  if (targetChain !== 'stellar' && (stellarBalance ?? 0) > 0) {
-    candidates.push({ type: 'stellar', chain: 'stellar', balance: stellarBalance! });
-  }
-
-  // A route we cannot complete is not a source at all — bridging over it would strand the USDC.
-  const usable = candidates.filter((c) => !isUnsupportedBridgePair(c.chain, targetChain));
-  usable.sort((a, b) => b.balance - a.balance);
-
-  const picked: ConsolidationSource[] = [];
-  for (const candidate of usable) {
-    if (remaining <= 0) break;
-    const take = Math.min(candidate.balance, remaining);
-    if (take <= 0) continue;
-    picked.push({ ...candidate, take });
-    remaining -= take;
-  }
-
-  return picked;
-}
+export { selectConsolidationSources, type ConsolidationSource } from './routing';
 
 /**
  * Move enough USDC onto `targetChain` to cover `requiredAmount`, by bridging from the

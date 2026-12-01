@@ -25,6 +25,8 @@ export function useCurrencies(scope: CurrencyScope = 'all') {
 
       return formatted;
     },
-    staleTime: 1000 * 60 * 60, // 1 hour
+    // The deposit list follows live liquidity (see Ramp.getOnRampCurrencies), so it is refreshed
+    // far sooner than the full catalogue, which changes only when a provider adds a corridor.
+    staleTime: scope === 'onramp' ? 1000 * 60 * 5 : 1000 * 60 * 60,
   });
 }

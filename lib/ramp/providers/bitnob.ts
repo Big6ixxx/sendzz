@@ -194,9 +194,12 @@ const APP_EVM_CHAINS = new Set([
 ]);
 
 /**
- * Chains this app can settle an off-ramp on — EVM chains, Solana, and Stellar (direct settlement).
+ * Chains this app can settle an off-ramp on: EVM chains and Solana.
+ *
+ * Not Stellar: Bitnob still lists it but refuses new Stellar addresses (422 CHAIN_SUSPENDED,
+ * 2026-12-01), so a Stellar balance is bridged to an EVM chain instead.
  */
-const APP_SETTLEMENT_CHAINS = new Set([...APP_EVM_CHAINS, "solana", "stellar"]);
+const APP_SETTLEMENT_CHAINS = new Set([...APP_EVM_CHAINS, "solana"]);
 
 let currencyNames: Intl.DisplayNames | null | undefined;
 function currencyName(code: string): string {

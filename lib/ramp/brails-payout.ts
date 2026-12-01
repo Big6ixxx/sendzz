@@ -649,33 +649,139 @@ export async function reconcileBrailsPayouts(
   return { retried, settled, review };
 }
 
+/** How long an order may wait for its deposit before it is closed, if the chain shows none. */
+const UNFUNDED_CLOSE_AFTER_MS = 48 * 60 * 60_000;
+
 /**
- * Withdrawals with no transaction hash a day and more after the order: listed, not failed.
+ * Close withdrawals that were never funded: no transaction hash two days after the order means
+ * failed, with nothing owed (no hash, so `finalize_withdrawal_failed` records no refund), and the
+ * user told their funds are still in their wallet. Most such orders were abandoned and placed
+ * again.
  *
- * No hash is not proof the user sent nothing. Saving it can fail after the transfer went
- * through, and then the deposit reaches Brails with nothing to match it to. Failing the
- * withdrawal would record nothing owed and hide money we hold; left processing, it stays where
- * an admin can see it, check the deposit address, and close it by hand.
+ * The one exception is money we can see. Saving the hash can fail after the transfer went
+ * through, so the chain is asked for USDC sent to the order's deposit address since the order,
+ * not already matched to another withdrawal. Failing one of those would record nothing owed
+ * while we hold the user's money: it is recorded as the order's deposit when it plainly is one
+ * (see below), and listed for review otherwise.
+ *
+ * Two days, not one: an EVM UserOperation can be held for up to a day (pendingSends.ts).
  */
-export async function listUnfundedBrailsWithdrawals(): Promise<string[]> {
+export async function closeUnfundedBrailsWithdrawals(
+  stopAt = Date.now() + 20_000,
+): Promise<{ closed: string[]; matched: string[]; review: string[]; deferred: string[] }> {
   const { data: rows } = await supabaseAdmin
     .from('withdrawals')
-    .select('provider_order_id')
+    .select('id, provider_order_id, amount_usdc, created_at, provider_metadata')
     .eq('provider', 'brails')
     .eq('status', 'processing')
     .is('tx_hash', null)
     .is('provider_metadata->brails->>payoutId', null)
-    // A day and two hours: an EVM UserOperation can be held for up to a day (pendingSends.ts).
-    .lt('created_at', new Date(Date.now() - 26 * 60 * 60_000).toISOString())
-    .limit(50);
-  const orders = (rows ?? []).map((r) => r.provider_order_id).filter((o): o is string => !!o);
-  if (orders.length) {
+    // Rows already listed for review are an admin's now; re-reading them every run would let
+    // them crowd out newer orders that still need closing.
+    .is('provider_metadata->brails->>unfundedReviewAt', null)
+    .lt('created_at', new Date(Date.now() - UNFUNDED_CLOSE_AFTER_MS).toISOString())
+    .order('created_at')
+    .limit(20);
+
+  const { usdcTransfersTo } = await import('@/lib/web3/deposit-scanner');
+  const closed: string[] = [];
+  const matched: string[] = [];
+  const review: string[] = [];
+  const deferred: string[] = [];
+  const toReview = async (id: string, orderId: string) => {
+    review.push(orderId);
+    await updateBrailsMeta(id, (b) => ({ ...b, unfundedReviewAt: new Date().toISOString() }));
+  };
+  for (const w of rows ?? []) {
+    const orderId = w.provider_order_id;
+    if (!orderId) continue;
+    if (Date.now() > stopAt) {
+      deferred.push(orderId);
+      continue;
+    }
+    const meta = (w.provider_metadata ?? {}) as { network?: string; deposit_address?: string };
+    const chain = (meta.network ?? '').toLowerCase();
+    try {
+      // A chain that cannot be checked from here (no Alchemy, or no address) counts as nothing
+      // sent, as any order with no hash two days on does. An Alchemy error throws: tried next run.
+      const transfers = (meta.deposit_address ? await usdcTransfersTo(chain, meta.deposit_address) : null) ?? [];
+      const since = Date.parse(w.created_at);
+      const after = transfers.filter((t) => {
+        const at = Date.parse(t.metadata?.blockTimestamp ?? '');
+        return !Number.isFinite(at) || at >= since;
+      });
+      // Deposits to this address that already belong to another withdrawal are not this one's.
+      // Compared without case, from both the hashes and every withdrawal on this address, so a
+      // hash stored in another case is still seen as taken. A lookup that fails decides nothing.
+      const hashes = after.map((t) => t.hash).filter(Boolean);
+      const variants = [...new Set(hashes.flatMap((h) => [h, h.toLowerCase()]))];
+      const [byHash, byAddress] = hashes.length
+        ? await Promise.all([
+            supabaseAdmin.from('withdrawals').select('tx_hash').in('tx_hash', variants),
+            supabaseAdmin
+              .from('withdrawals')
+              .select('tx_hash')
+              .eq('provider_metadata->>deposit_address', meta.deposit_address!)
+              .not('tx_hash', 'is', null),
+          ])
+        : [{ data: [], error: null }, { data: [], error: null }];
+      if (byHash.error || byAddress.error) throw new Error((byHash.error ?? byAddress.error)!.message);
+      const taken = new Set([...(byHash.data ?? []), ...(byAddress.data ?? [])].map((r) => r.tx_hash?.toLowerCase()));
+      const unmatched = after.filter((t) => !taken.has(t.hash.toLowerCase()));
+      // One transfer of at least the order's amount within a day of it is this order's deposit
+      // with its hash never saved. Recording it hands the row to the deposit backstop and the
+      // uncredited-deposit alert, which email the admins; anything less clear-cut is left alone.
+      const own = unmatched.filter(
+        (t) => (t.value ?? 0) + 1e-6 >= Number(w.amount_usdc) && Date.parse(t.metadata?.blockTimestamp ?? '') - since < 24 * 60 * 60_000,
+      );
+      if (unmatched.length === 1 && own.length === 1) {
+        const { data: saved } = await supabaseAdmin
+          .from('withdrawals')
+          .update({ tx_hash: own[0].hash })
+          .eq('id', w.id)
+          .is('tx_hash', null)
+          .select('id');
+        if (saved?.length) {
+          console.error(`[Reconcile Brails] ⚠ ${orderId}: its deposit ${own[0].hash} was never recorded; recorded it now.`);
+          matched.push(orderId);
+          continue;
+        }
+      }
+      if (unmatched.length) {
+        console.error(
+          `[Reconcile Brails] ⚠ ${orderId}: no hash recorded, but USDC reached its deposit address since the ` +
+            `order (${unmatched.map((t) => t.hash).join(', ')}). Left open: match it by hand.`,
+        );
+        await toReview(w.id, orderId);
+        continue;
+      }
+
+      const { error } = await supabaseAdmin.rpc('finalize_withdrawal_failed', {
+        p_paycrest_order_id: orderId,
+        p_reason: 'No deposit arrived within two days; nothing was sent',
+      });
+      if (error) {
+        console.error(`[Reconcile Brails] ${orderId}: could not close the unfunded order, tried next run: ${error.message}`);
+        continue;
+      }
+      await updateBrailsMeta(w.id, (b) => ({ ...b, payoutId: 'rejected', closedUnfundedAt: new Date().toISOString() }));
+      await triggerWithdrawalNotifications(orderId, 'failed');
+      await releaseBenefitsForOrder(orderId);
+      closed.push(orderId);
+    } catch (e) {
+      console.error(`[Reconcile Brails] ${orderId}: unfunded check failed, tried next run:`, e instanceof Error ? e.message : e);
+    }
+  }
+  if (closed.length) console.log(`[Reconcile Brails] closed ${closed.length} unfunded withdrawal(s): ${closed.join(', ')}`);
+  if (review.length) {
     console.warn(
-      `[Reconcile Brails] ${orders.length} withdrawal(s) with no transaction a day on — check their deposit ` +
-        `addresses at Brails before closing: ${orders.join(', ')}`,
+      `[Reconcile Brails] ${review.length} withdrawal(s) with no transaction two days on could not be closed ` +
+        `automatically — check their deposit addresses at Brails: ${review.join(', ')}. Not listed again.`,
     );
   }
-  return orders;
+  if (matched.length) console.log(`[Reconcile Brails] recovered the deposit of ${matched.length} withdrawal(s): ${matched.join(', ')}`);
+  if (deferred.length) console.log(`[Reconcile Brails] out of time; ${deferred.length} unfunded withdrawal(s) left for the next run.`);
+  return { closed, matched, review, deferred };
 }
 
 /** How long a sent deposit may go uncredited, from our first sighting, before an admin is told. */
