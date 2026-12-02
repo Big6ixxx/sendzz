@@ -1,6 +1,6 @@
 import { toModularTransport } from '@circle-fin/modular-wallets-core';
 import { EIP1193Provider } from '@privy-io/react-auth';
-import { createPublicClient, encodeFunctionData, parseAbi, parseUnits, type Address } from 'viem';
+import { createPublicClient, encodeFunctionData, parseAbi, parseUnits, type Address, type Hex } from 'viem';
 import { createBundlerClient } from 'viem/account-abstraction';
 import { getCircleClient } from './circle-client';
 import {
@@ -99,26 +99,7 @@ export async function executeCircleGaslessBatchTransfer(
   if (!selectedChain || !usdcContractAddress) {
     throw new Error(`Unsupported chain for transfer: ${targetChain}`);
   }
-  
-  // Circle's bundler + paymaster endpoint — handles gas sponsorship via our policy
-  const SEND_RPC_URL = `${CIRCLE_SEND_URL}/${getChainSlug(targetChain)}`;
 
-  // 1. Get Circle smart account
-  const { account } = await getCircleClient(
-    provider as unknown as Parameters<typeof getCircleClient>[0],
-    targetChain
-  );
-
-  // 2. Create bundler client using Circle's send transport
-  const sendTransport = toModularTransport(SEND_RPC_URL, CIRCLE_CLIENT_KEY!);
-
-  const bundlerClient = createBundlerClient({
-    chain: selectedChain,
-    transport: sendTransport,
-    account,
-  });
-
-  // 3. Encode all transfers as multiple calls
   const calls = transfers.map((t) => {
     const amountParsed = parseUnits(t.amountUSDC, 6);
     const transferData = encodeFunctionData({
@@ -132,6 +113,43 @@ export async function executeCircleGaslessBatchTransfer(
       data: transferData,
       value: 0n,
     };
+  });
+
+  return sendSponsoredCalls(provider, targetChain, calls, onBroadcast);
+}
+
+/**
+ * Sends calls from the user's smart account as one UserOperation, gas paid by our policy, and
+ * waits for the transaction hash.
+ */
+export async function sendSponsoredCalls(
+  provider: EIP1193Provider,
+  targetChain: SupportedChain,
+  calls: { to: Address; data: Hex; value: bigint }[],
+  onBroadcast?: OnBroadcast,
+  /** Refuse to send unless the signing account is this address (when the calls pay out to it). */
+  expectSender?: string,
+): Promise<string> {
+  const selectedChain = VIEM_CHAINS[targetChain];
+  if (!selectedChain) throw new Error(`Unsupported chain: ${targetChain}`);
+
+  // Circle's bundler + paymaster endpoint — handles gas sponsorship via our policy
+  const SEND_RPC_URL = `${CIRCLE_SEND_URL}/${getChainSlug(targetChain)}`;
+
+  const { account } = await getCircleClient(
+    provider as unknown as Parameters<typeof getCircleClient>[0],
+    targetChain
+  );
+  if (expectSender && account.address.toLowerCase() !== expectSender.toLowerCase()) {
+    throw new Error(`Wallet address mismatch on ${targetChain}; nothing was sent.`);
+  }
+
+  const sendTransport = toModularTransport(SEND_RPC_URL, CIRCLE_CLIENT_KEY!);
+
+  const bundlerClient = createBundlerClient({
+    chain: selectedChain,
+    transport: sendTransport,
+    account,
   });
 
   const policyId = GAS_POLICY_IDS[targetChain];
@@ -148,7 +166,7 @@ export async function executeCircleGaslessBatchTransfer(
   );
 
   // 4. Send UserOperation in one batch with adaptive verification gas and chain-specific fee floors
-  console.log(`[BatchTransfer] Sending UserOp with ${calls.length} calls on ${targetChain}...`);
+  console.log(`[SponsoredCalls] Sending UserOp with ${calls.length} calls on ${targetChain}...`);
 
   const userOpHash = await sendWithAdaptiveVerificationGas(targetChain, (verificationGasLimit: bigint | undefined) =>
     bundlerClient.sendUserOperation({
@@ -162,7 +180,7 @@ export async function executeCircleGaslessBatchTransfer(
     }),
   );
 
-  console.log('[BatchTransfer] UserOp Hash:', userOpHash);
+  console.log('[SponsoredCalls] UserOp Hash:', userOpHash);
 
   // The bundler has it and will include it. Write the intent down NOW, while we still can —
   // everything after this line is a wait that may not survive. Failures here are swallowed: a
@@ -171,7 +189,7 @@ export async function executeCircleGaslessBatchTransfer(
     try {
       await onBroadcast(userOpHash);
     } catch (err) {
-      console.error('[BatchTransfer] onBroadcast failed (continuing):', err);
+      console.error('[SponsoredCalls] onBroadcast failed (continuing):', err);
     }
   }
 
@@ -186,6 +204,6 @@ export async function executeCircleGaslessBatchTransfer(
   // and distinguishes "reverted on-chain" (a true failure) from "not confirmed yet".
   const txHash = await resolveUserOpToTxHash(bundlerClient, userOpHash, USEROP_CONFIRM_MS);
 
-  console.log('[BatchTransfer] Success:', txHash);
+  console.log('[SponsoredCalls] Success:', txHash);
   return txHash;
 }

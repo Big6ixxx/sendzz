@@ -5,6 +5,7 @@ import { DepositWithdrawDialog } from "@/components/deposit-withdraw/DepositWith
 import { HistoryModule, type Activity } from "@/components/HistoryModule";
 import { ActivityDetailModal } from "@/components/ActivityDetailModal";
 import { PendingIncomingPanel } from "@/components/PendingIncomingPanel";
+import { ConvertUsdtPanel } from "@/components/ConvertUsdtPanel";
 import { TransferModule } from "@/components/TransferModule";
 import {
   Tooltip,
@@ -524,6 +525,11 @@ export default function Dashboard() {
         <PendingIncomingPanel
           userId={user.id}
           userEmail={user.email?.address || ""}
+        />
+
+        <ConvertUsdtPanel
+          smartAddress={smartAddress}
+          embeddedProvider={wallets.find((w) => w.walletClientType === "privy")}
         />
 
         {showSecurityNudge && (
