@@ -2,7 +2,7 @@
 
 import { markSessionTransacted, requireUserId } from "@/lib/auth/session";
 import { toUserSafeMessage } from "@/lib/errors/sanitize";
-import { payoutRailOf, pickBank, Ramp } from "@/lib/ramp";
+import { isOffRampPaused, payoutRailOf, pickBank, Ramp } from "@/lib/ramp";
 import { isBridgeable } from "@/lib/circle/gateway";
 import { getCorridorFee, getProviderFee, resolveFeeTreasury } from "@/lib/ramp/fees";
 import { resolvePayoutFiat } from "@/lib/ramp/payout-figure";
@@ -80,6 +80,12 @@ export async function getCorridorFeeAction(
 }
 
 async function corridorFeeOf(provider: RampProviderName, currency: string, bankCode?: string, country?: string): Promise<number> {
+  // A paused provider takes no withdrawals, so its fee (a live quote, for Brails) is not asked.
+  // Callers already leave a failed fee out silently; the name goes to our logs, never the message.
+  if (isOffRampPaused(provider)) {
+    console.warn(`[Ramp] fee asked of paused provider ${provider} (${currency}); refused`);
+    throw new Error("Fee unavailable");
+  }
   if (provider === "brails") {
     const { brailsPayoutFee } = await import("@/lib/ramp/providers/brails");
     return brailsPayoutFee(currency, country);
@@ -933,8 +939,9 @@ export async function verifyBankAccount(
   const ordered = await Ramp.offRampProviderOrder(fiat, network).catch(
     () => [] as RampProviderName[],
   );
+  // A form loaded before a provider was paused may still name it; it is left out, not tried.
   const candidates = [
-    ...(provider ? [provider] : []),
+    ...(provider && !isOffRampPaused(provider) ? [provider] : []),
     ...ordered.filter((p) => p !== provider),
   ];
   if (candidates.length === 0) candidates.push("paycrest");
@@ -998,7 +1005,8 @@ export async function getOffRampProviderOrder(
  */
 export async function getKycGatedNetworks(currency: string, country: string): Promise<string[]> {
   const { brailsNeedsSender } = await import("@/lib/ramp/providers/brails");
-  if (!country || !brailsNeedsSender(country)) return [];
+  // Paused, Brails pays no network, so none is gated behind verifying for it.
+  if (!country || !brailsNeedsSender(country) || isOffRampPaused("brails")) return [];
 
   const session = await requireUserId().catch(() => null);
   if (!session) return [];

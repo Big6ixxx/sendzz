@@ -611,6 +611,11 @@ export async function recordWithdrawal(params: {
 export async function triggerWithdrawalNotifications(
   paycrestOrderId: string,
   status: "completed" | "failed" | "reversed",
+  /**
+   * Set when an admin failed it by hand from the dashboard: the debt goes straight onto the
+   * refunds list in front of them, so the "refund owed" email to the admins is not sent.
+   */
+  opts: { adminTriggered?: boolean } = {},
 ): Promise<void> {
   try {
     // Everything the receipt renders. The email used to select six columns and print six rows,
@@ -848,7 +853,7 @@ export async function triggerWithdrawalNotifications(
       //
       // Inside the notification guard above, so the webhook, the browser and the cron all
       // noticing the same failure send one alert between them, not three.
-      if (refundOwed) {
+      if (refundOwed && !opts.adminTriggered) {
         const chain = refundRow?.source_chain ?? null;
         const { data: u } = await supabaseAdmin
           .from("users")

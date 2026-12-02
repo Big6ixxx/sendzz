@@ -105,3 +105,35 @@ export interface AdminPendingRefund {
   refundTxHash: string | null;
   refundedAt: string | null;
 }
+
+/**
+ * A withdrawal whose USDC reached the provider but never became a payout: still `processing`,
+ * flagged by the uncredited-deposit alert. Closed from the refunds page, as paid or as owed.
+ */
+export interface AdminStuckWithdrawal {
+  withdrawalId: string;
+  orderId: string | null;
+  email: string | null;
+  amountUsdc: number;
+  fiatAmount: number | null;
+  fiatCurrency: string;
+  chain: string | null;
+  txHash: string | null;
+  provider: string | null;
+  createdAt: string;
+  /** When the admins were emailed about it. */
+  alertedAt: string;
+  /**
+   * What the alert found (lib/email/admin-alerts `UncreditedFinding`); null for alerts sent
+   * before it was saved. `not_on_ledger` means the USDC never left the user's wallet.
+   */
+  finding: string | null;
+  /** Where the fiat was headed, for paying it on the provider's dashboard. */
+  payout: {
+    accountNumber: string | null;
+    accountName: string | null;
+    bankName: string | null;
+    masked: string | null;
+    payable: boolean;
+  };
+}

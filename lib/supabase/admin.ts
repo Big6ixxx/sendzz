@@ -3,6 +3,7 @@
 import type {
   AdminDateRange,
   AdminPendingRefund,
+  AdminStuckWithdrawal,
   AdminTransaction,
   AdminUserDetail,
 } from '@/types/admin';
@@ -435,6 +436,110 @@ export async function getPendingRefunds(
       refundedAt: r.refunded_at,
     } satisfies AdminPendingRefund;
   });
+}
+
+/**
+ * Withdrawals stuck at the provider (lib/ramp/stuck-withdrawals): the USDC arrived, no payout
+ * followed, the admins were emailed. Still processing, so not on the refunds list above.
+ */
+export async function getStuckWithdrawals(accessToken?: string): Promise<AdminStuckWithdrawal[]> {
+  await requireAdmin(accessToken);
+  const { stuckWithdrawalIds } = await import('@/lib/ramp/stuck-withdrawals');
+  // Thrown, not emptied: a list that silently shows nothing reads as "nothing stuck".
+  const stuck = await stuckWithdrawalIds().catch((e) => {
+    console.error('[Admin] getStuckWithdrawals failed:', e instanceof Error ? e.message : e);
+    throw new Error('Could not load the stuck withdrawals.');
+  });
+  if (!stuck.size) return [];
+
+  // Fifty ids per request, as the alert lookup does: one `in` list of every stuck id could
+  // overrun the URL just when many are stuck.
+  const ids = [...stuck.keys()];
+  const rows = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const { data, error } = await supabaseAdmin
+      .from('withdrawals')
+      .select(
+        'id, user_id, provider_order_id, provider, amount_usdc, fiat_amount, fiat_currency, source_chain, tx_hash, created_at, bank_account_masked, pending_beneficiary',
+      )
+      .in('id', ids.slice(i, i + 50));
+    if (error) {
+      console.error('[Admin] getStuckWithdrawals failed:', error.message);
+      throw new Error('Could not load the stuck withdrawals.');
+    }
+    rows.push(...(data ?? []));
+  }
+  if (!rows.length) return [];
+  rows.sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+  const userIds = Array.from(new Set(rows.map((r) => r.user_id)));
+  const [{ data: users }, { data: contactRows }] = await Promise.all([
+    supabaseAdmin.from('users').select('id, email').in('id', userIds),
+    supabaseAdmin
+      .from('bank_contacts')
+      .select('user_id, bank_name, bank_code, account_number, account_name')
+      .in('user_id', userIds),
+  ]);
+  const emailById = new Map((users ?? []).map((u) => [u.id, u.email]));
+
+  return rows.map((r) => {
+    const destination = resolvePayoutDestination({
+      sealedBeneficiary: r.pending_beneficiary,
+      bankAccountMasked: r.bank_account_masked,
+      contacts: (contactRows ?? []).filter((c) => c.user_id === r.user_id),
+    });
+    return {
+      withdrawalId: r.id,
+      orderId: r.provider_order_id,
+      email: emailById.get(r.user_id) ?? null,
+      amountUsdc: Number(r.amount_usdc ?? 0),
+      fiatAmount: r.fiat_amount,
+      fiatCurrency: r.fiat_currency,
+      chain: r.source_chain,
+      txHash: r.tx_hash,
+      provider: r.provider,
+      createdAt: r.created_at,
+      alertedAt: stuck.get(r.id)!.alertedAt,
+      finding: stuck.get(r.id)!.finding,
+      payout: {
+        accountNumber: destination.accountNumber,
+        accountName: destination.accountName,
+        bankName: destination.bankName,
+        masked: destination.masked,
+        payable: isPayable(destination),
+      },
+    } satisfies AdminStuckWithdrawal;
+  });
+}
+
+/** A stuck withdrawal was paid on the provider's dashboard: mark it completed, send the receipt. */
+export async function markStuckWithdrawalPaid(
+  withdrawalId: string,
+  accessToken?: string,
+): Promise<{ ok: boolean; reason?: string }> {
+  const session = await requireAdmin(accessToken);
+  const { completeStuckWithdrawal } = await import('@/lib/ramp/stuck-withdrawals');
+  try {
+    return await completeStuckWithdrawal(withdrawalId, session?.email ?? 'admin');
+  } catch (e) {
+    console.error('[Admin] markStuckWithdrawalPaid failed:', e);
+    return { ok: false, reason: 'Could not mark it paid. Nothing was changed.' };
+  }
+}
+
+/** A stuck withdrawal will not be paid: fail it, which moves it to the refunds owed. */
+export async function failStuckWithdrawalAction(
+  withdrawalId: string,
+  accessToken?: string,
+): Promise<{ ok: boolean; reason?: string }> {
+  const session = await requireAdmin(accessToken);
+  const { failStuckWithdrawal } = await import('@/lib/ramp/stuck-withdrawals');
+  try {
+    return await failStuckWithdrawal(withdrawalId, session?.email ?? 'admin');
+  } catch (e) {
+    console.error('[Admin] failStuckWithdrawalAction failed:', e);
+    return { ok: false, reason: 'Could not fail it. Nothing was changed.' };
+  }
 }
 
 /**

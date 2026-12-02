@@ -924,6 +924,9 @@ export async function alertUncreditedBrailsDeposits(stopAt = Date.now() + 20_000
         await supabaseAdmin.from('ops_alert_log').delete().eq('key', sentKey(w.id));
         continue;
       }
+      // Kept on the row for the admin page's "Stuck at provider" list, which decides from it
+      // whether failing the withdrawal owes the user anything (not when it never hit the ledger).
+      await updateBrailsMeta(w.id, (b) => ({ ...b, uncreditedFinding: finding }));
       alerted.push(orderId);
     } catch (e) {
       console.error(`[Reconcile Brails] ${orderId}: uncredited check failed:`, e instanceof Error ? e.message : e);

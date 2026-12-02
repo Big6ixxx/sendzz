@@ -366,6 +366,22 @@ const OFFRAMP_BLOCKED: Record<string, RampProviderName[]> = {
   // runs before the user signs again — so a wrong value costs an error rather than a deposit.
 };
 
+/**
+ * Providers taking no new withdrawals at all, in any currency. Orders already placed with them
+ * still finish through their webhooks.
+ *
+ * Brails, since 2026-12-02: from 30 November its deposits stay USDC (`deposit_usdc`) instead of
+ * arriving as USD (`deposit_usd`), so the webhook no longer starts the payout and every Brails
+ * withdrawal waited for a manual payout. Paused until Brails says how payouts are to be funded
+ * now; to restore, empty this set (and accept `deposit_usdc` in app/api/webhook/brails).
+ */
+const OFFRAMP_PAUSED = new Set<RampProviderName>(["brails"]);
+
+/** Paused for withdrawals: none of its quotes, fees, banks or countries are asked for. */
+export function isOffRampPaused(name: string): boolean {
+  return OFFRAMP_PAUSED.has(name as RampProviderName);
+}
+
 function blockedProviders(currency: string): Set<string> {
   const fromEnv = process.env.RAMP_OFFRAMP_BLOCK;
   const wanted = currency.toUpperCase();
@@ -439,6 +455,7 @@ export const Ramp = {
     const only = process.env.RAMP_OFFRAMP_ONLY?.trim().toLowerCase();
     const sorted = [...allProviders()]
       .filter((p) => !only || p.name === only)
+      .filter((p) => !OFFRAMP_PAUSED.has(p.name))
       .sort((a, b) => rank(a.name) - rank(b.name));
 
     const blocked = blockedProviders(currency);
@@ -470,7 +487,10 @@ export const Ramp = {
     return out;
   },
 
+  // Each call naming a provider honours the withdrawal pause as the ordered ones do: a paused
+  // provider lists nothing, verifies nothing, quotes nothing and takes no order.
   institutionsFor(provider: RampProviderName, currency: RampCurrency, country?: string) {
+    if (isOffRampPaused(provider)) return Promise.resolve({ data: [] as RampInstitution[] });
     return institutionsOf(byName(provider), currency, country);
   },
 
@@ -480,10 +500,12 @@ export const Ramp = {
     accountNumber: string,
     currency?: RampCurrency,
   ): Promise<RampVerifyAccountResponse> {
+    if (isOffRampPaused(provider)) return Promise.reject(new RampUnsupportedError(provider, "offRamp", "Provider paused"));
     return byName(provider).verifyAccount(institution, accountNumber, currency);
   },
 
   createOffRampOrderFor(provider: RampProviderName, params: CreateOffRampParams) {
+    if (isOffRampPaused(provider)) return Promise.reject(new RampUnsupportedError(provider, "offRamp", "Provider paused"));
     return byName(provider).createOffRampOrder(params);
   },
 
@@ -498,7 +520,7 @@ export const Ramp = {
     params: QuoteOffRampParams,
   ): Promise<RampPayoutQuote | null> {
     const p = byName(provider);
-    if (!p.quoteOffRamp) return null;
+    if (!p.quoteOffRamp || isOffRampPaused(provider)) return null;
     try {
       return await p.quoteOffRamp(params);
     } catch (e) {
@@ -512,6 +534,7 @@ export const Ramp = {
    * that cannot price a currency right now is treated as down for it.
    */
   async offRampRateFor(provider: RampProviderName, currency: RampCurrency, network?: string): Promise<number | null> {
+    if (isOffRampPaused(provider)) return null;
     try {
       const rate = Number((await byName(provider).getRates(1, currency, network)).data.sell?.rate);
       return rate > 0 ? rate : null;
@@ -534,6 +557,7 @@ export const Ramp = {
   },
 
   settlementNetworksFor(provider: RampProviderName): Promise<string[]> {
+    if (isOffRampPaused(provider)) return Promise.resolve([]);
     return byName(provider).getSettlementNetworks();
   },
 
@@ -598,6 +622,7 @@ export const Ramp = {
     /** The payout country: lists are per country, and XOF/XAF span several. */
     country?: string,
   ): Promise<{ code: string; name: string } | null> {
+    if (isOffRampPaused(provider)) return null;
     const { data } = await institutionsOf(byName(provider), currency, country);
     return pickBank(data, bank, country);
   },
@@ -668,7 +693,8 @@ export const Ramp = {
     const only = process.env.RAMP_OFFRAMP_ONLY?.trim().toLowerCase();
     const blocked = blockedProviders(currency);
     const eligible = allProviders().filter(
-      (p) => p.capabilities.institutions && !blocked.has(p.name) && (!only || p.name === only),
+      (p) =>
+        p.capabilities.institutions && !blocked.has(p.name) && !isOffRampPaused(p.name) && (!only || p.name === only),
     );
     const lists = await Promise.all(
       eligible.map((p) =>
@@ -721,7 +747,7 @@ export const Ramp = {
     const merged = new Map<string, RampCountry>();
 
     for (const provider of allProviders()) {
-      if (!provider.getPayoutCountries) continue;
+      if (!provider.getPayoutCountries || isOffRampPaused(provider.name)) continue;
       try {
         const { data } = await provider.getPayoutCountries();
         for (const country of data) {
