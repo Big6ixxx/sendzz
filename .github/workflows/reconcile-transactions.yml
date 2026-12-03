@@ -8,7 +8,9 @@ name: Reconcile transactions
 # is why this cannot be the primary.
 #
 # It stays because it runs from outside the deployment: if the app host is wedged, this still
-# fires and the failure is visible in the Actions tab rather than silent.
+# fires and the failure is visible in the Actions tab rather than silent. Hourly is enough for
+# that job — it was every 5 minutes, which added ~290 runs a day on top of Coolify's ~720 and
+# a large share of the project's Supabase egress and log volume.
 #
 # Setup (repo → Settings → Secrets and variables → Actions):
 #   • Secret  DEPLOY_URL   – your deployment origin, e.g. https://app.sendzz.io
@@ -17,7 +19,7 @@ name: Reconcile transactions
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 jobs:

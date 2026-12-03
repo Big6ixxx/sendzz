@@ -25,6 +25,7 @@ function sweepFn(cron: string): string {
 
 describe('Stellar deposits are swept on every cron run', () => {
   const cron = read('app/api/cron/reconcile-transactions/route.ts');
+  const migration = read('supabase/migrations/067_reconcile_sweep_batch.sql');
 
   it('runs a Stellar pass that is not behind the daily due-check', () => {
     expect(cron).toMatch(/sweepRail\('stellar'\)/);
@@ -38,7 +39,9 @@ describe('Stellar deposits are swept on every cron run', () => {
     // per-IP rate limit. A fixed batch keeps the cost flat; only the lap time grows.
     const fn = sweepFn(cron);
     expect(fn).toMatch(/rail === 'stellar' \? STELLAR_SWEEP_BATCH : SOLANA_SWEEP_BATCH/);
-    expect(fn).toMatch(/slice\(0, batchSize\)/);
+    // The batch is cut in the database (migration 067), not after reading the whole roster.
+    expect(fn).toMatch(/rpc\('reconcile_sweep_batch', \{\s*p_chain: rail,\s*p_limit: batchSize,?\s*\}\)/);
+    expect(migration).toMatch(/LIMIT GREATEST\(p_limit, 0\)/);
   });
 
   it('rotates without starving anyone', () => {
@@ -47,8 +50,9 @@ describe('Stellar deposits are swept on every cron run', () => {
     // "when did we last look", and never-swept users must sort ahead of everyone.
     const fn = sweepFn(cron);
     expect(fn).toMatch(/touchSweep\(u\.id, rail\)/);
-    expect(fn).toMatch(/\.eq\('chain', rail\)/);
-    expect(fn).toMatch(/if \(!ta\) return -1;/);
+    // Each rail rotates on its own sync-state row, never-swept (no row) first.
+    expect(migration).toMatch(/AND s\.chain = p_chain/);
+    expect(migration).toMatch(/ORDER BY s\.updated_at ASC NULLS FIRST/);
   });
 
   it('touches the timestamp without ever writing the cursor', () => {

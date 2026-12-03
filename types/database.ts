@@ -1258,6 +1258,11 @@ export interface Database {
         Args: { p_session_id: string };
         Returns: undefined;
       };
+      // Reconcile cron sweep batch (migration 067).
+      reconcile_sweep_batch: {
+        Args: { p_chain: string; p_limit: number };
+        Returns: { id: string; address: string }[];
+      };
       // Public dashboard aggregates (migration 031). Return JSON blobs.
       get_public_stats: {
         Args: Record<string, never>;

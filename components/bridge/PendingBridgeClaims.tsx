@@ -64,7 +64,9 @@ export function PendingBridgeClaims({
     queryKey: ["pending-bridge-claims", userEmail],
     queryFn: () => getPendingBridgeClaims(),
     enabled: !!userEmail,
-    refetchInterval: 20_000,
+    // Fast only while a claim is actually waiting; otherwise once every few minutes is enough
+    // to notice one appear.
+    refetchInterval: (query) => ((query.state.data?.length ?? 0) > 0 ? 20_000 : 180_000),
   });
 
   /**

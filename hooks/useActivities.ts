@@ -131,7 +131,11 @@ export function useActivities(userEmail: string, userId: string) {
     // page can fetch before it knows the user id, leaving self-sends in everyone's list.
     select: withoutSelfSends,
     enabled: !!userEmail,
-    refetchInterval: 15000,
+    // Once a minute, not every 15 seconds. Each load reads five tables in full and may check
+    // pending bridges and ramp orders upstream; at 15s one open tab cost ~240 of those an hour.
+    // React Query already pauses this while the tab is hidden, and actions that change the list
+    // invalidate it directly, so a user's own changes still show up straight away.
+    refetchInterval: 60_000,
     // Shared by the history list, the waiting-for-you panel and the detail page: one load
     // serves all of them for a few seconds instead of each mount loading it again.
     staleTime: 10_000,

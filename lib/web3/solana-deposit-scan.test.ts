@@ -109,6 +109,17 @@ describe('signatures are stored as the chain wrote them', () => {
     expect(fetched).toHaveBeenCalledTimes(1);
     expect(scan.nextCursor).toBe(sig(2));
   });
+
+  it('asks a known-lookup once, with only this batch, before fetching anything', async () => {
+    const fetched = vi.fn(async () => tx('0', '1000000'));
+    const { rpc } = fakeRpc([info(1), info(2)], fetched);
+    const lookup = vi.fn(async () => new Set([sig(1).toLowerCase()]));
+    const scan = await scanSolana(rpc, { userId: 'u1', ownerAddress: OWNER, usdcMint: MINT, cursor: null, known: lookup });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith([sig(1), sig(2)]);
+    expect(scan.rows.map((r) => r.tx_hash)).toEqual([sig(2)]);
+    expect(fetched).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('the cursor never moves past a transaction that could not be read', () => {
