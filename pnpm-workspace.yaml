@@ -30,7 +30,3 @@ overrides:
   'cross-spawn@>=7 <7.1.0': ^7.1.0
   'terser@>=5 <5.51.3': ^5.51.3
   'dompurify@>=3 <3.4.17': ^3.4.17
-  # Lint only, not security. 7.1 turns the React Compiler rules (set-state-in-effect, refs,
-  # purity, immutability) into errors: 35 of them across 17 files. Held at 7.0.1 until those
-  # are worked through on purpose rather than as a side effect of a lockfile refresh.
-  eslint-plugin-react-hooks: 7.0.1

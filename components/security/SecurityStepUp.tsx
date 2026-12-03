@@ -14,7 +14,7 @@
  * account has one — nobody can be locked out of their own settings by this.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { startAuthentication } from "@simplewebauthn/browser";
 import { Fingerprint, Loader2, Mail, ShieldAlert, Smartphone } from "lucide-react";
 import { toast } from "sonner";
@@ -68,14 +68,22 @@ export function SecurityStepUp({
   ];
 
   // Open on the strongest method the account actually has. Somebody with a passkey should not
-  // have to wait for an email they did not need.
-  useEffect(() => {
-    if (!request) return;
-    setCode("");
-    setCodeId(null);
-    setError(null);
-    sentFor.current = null;
-    setMethod(request.passkeyEnabled ? "passkey" : request.totpEnabled ? "totp" : "email");
+  // have to wait for an email they did not need. Reset while rendering, when a new request
+  // arrives, so the previous request's code or error is never shown against it.
+  const [seenRequest, setSeenRequest] = useState<StepUpRequest | null>(null);
+  if (request !== seenRequest) {
+    setSeenRequest(request);
+    if (request) {
+      setCode("");
+      setCodeId(null);
+      setError(null);
+      setMethod(request.passkeyEnabled ? "passkey" : request.totpEnabled ? "totp" : "email");
+    }
+  }
+  // Refs cannot be written while rendering. A layout effect still runs before the effect below
+  // that sends the email code, so a new request always gets its own code.
+  useLayoutEffect(() => {
+    if (request) sentFor.current = null;
   }, [request]);
 
   const post = useCallback(

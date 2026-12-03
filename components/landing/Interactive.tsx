@@ -194,8 +194,12 @@ export function HowItWorks() {
   const wrap = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ height: 0, stickyTop: 0, start: 0 });
+  // Read by the scroll transform below, outside React's render. Synced in a layout effect (refs
+  // cannot be written while rendering), which still lands before the next paint and scroll.
   const start = useRef(0);
-  start.current = box.start;
+  useLayoutEffect(() => {
+    start.current = box.start;
+  }, [box.start]);
 
   useLayoutEffect(() => {
     if (!pinned) return;
@@ -260,11 +264,15 @@ export function HowItWorks() {
   const step2 = useTransform(t, [1, 1.2], [0.45, 1], { clamp: true });
   const step3 = useTransform(t, [2, 2.2], [0.45, 1], { clamp: true });
 
-  const stepRefs = [useRef<HTMLLIElement>(null), useRef<HTMLLIElement>(null), useRef<HTMLLIElement>(null)];
+  // Three named refs rather than an array of them: indexing into an array of refs while
+  // rendering reads to the React Compiler as reading a ref.
+  const step1Ref = useRef<HTMLLIElement>(null);
+  const step2Ref = useRef<HTMLLIElement>(null);
+  const step3Ref = useRef<HTMLLIElement>(null);
   const seen = [
-    useInView(stepRefs[0], { once: true, margin: "0px 0px -30% 0px" }),
-    useInView(stepRefs[1], { once: true, margin: "0px 0px -30% 0px" }),
-    useInView(stepRefs[2], { once: true, margin: "0px 0px -30% 0px" }),
+    useInView(step1Ref, { once: true, margin: "0px 0px -30% 0px" }),
+    useInView(step2Ref, { once: true, margin: "0px 0px -30% 0px" }),
+    useInView(step3Ref, { once: true, margin: "0px 0px -30% 0px" }),
   ];
 
   useEffect(() => {
@@ -313,21 +321,21 @@ export function HowItWorks() {
             )}
 
             <ol className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              <Step stepRef={stepRefs[0]} pinned={pinned} n={1} title="Type their email" body="No account numbers, no wallet addresses, no SWIFT codes. Just the email they already use.">
+              <Step stepRef={step1Ref} pinned={pinned} n={1} title="Type their email" body="No account numbers, no wallet addresses, no SWIFT codes. Just the email they already use.">
                 <div className="flex min-h-[50.5px] gap-2.5 rounded-2xl bg-white px-4 py-3.5 text-[15px]">
                   <span className="text-[var(--lp-muted)]">To</span>
                   <motion.span className="lp-mono">{typedText}</motion.span>
                   <span className="lp-caret w-0.5 bg-[var(--lp-ink)]" />
                 </div>
               </Step>
-              <Step stepRef={stepRefs[1]} pinned={pinned} delay={0.08} opacity={step2} n={2} title="Pick an amount" body="See exactly what they'll get before you send. The fee line always reads zero.">
+              <Step stepRef={step2Ref} pinned={pinned} delay={0.08} opacity={step2} n={2} title="Pick an amount" body="See exactly what they'll get before you send. The fee line always reads zero.">
                 <div className="flex min-h-[50.5px] flex-wrap justify-between gap-x-2.5 rounded-2xl bg-white px-4 py-3.5 text-[15px] tabular-nums">
                   <motion.span className="font-semibold">{usdText}</motion.span>
                   <motion.span className="lp-mono text-[var(--lp-muted)]">{ngnText}</motion.span>
                 </div>
               </Step>
               <Step
-                stepRef={stepRefs[2]}
+                stepRef={step3Ref}
                 pinned={pinned}
                 delay={0.16}
                 opacity={step3}

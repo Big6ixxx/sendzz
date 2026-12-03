@@ -1,6 +1,7 @@
 'use client';
 
 import { use, useEffect, useState, useMemo } from 'react';
+import { useNow } from '@/hooks/useNow';
 import { usePrivy, useWallets } from '@privy-io/react-auth';
 import Link from 'next/link';
 import { format } from 'date-fns';
@@ -286,6 +287,8 @@ export default function ActivityDetailPage({
 
   const [isClaiming, setIsClaiming] = useState(false);
   const [claimSuccess, setClaimSuccess] = useState(false);
+  // Ticks while the page is open, so "Completed" gives way to the claim button at ten minutes.
+  const now = useNow();
   const [estimatedFiatRate, setEstimatedFiatRate] = useState<number | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
@@ -762,7 +765,7 @@ export default function ActivityDetailPage({
                 <div className="flex-1 h-12 rounded-xl flex items-center justify-center gap-2 font-bold text-[10px] uppercase tracking-widest bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                   <Check className="w-3.5 h-3.5" /> Claimed Successfully
                 </div>
-              ) : Date.now() - new Date(activity.timestamp).getTime() < 10 * 60 * 1000 ? (
+              ) : now - new Date(activity.timestamp).getTime() < 10 * 60 * 1000 ? (
                 <div className="flex-1 h-12 rounded-xl flex items-center justify-center gap-2 font-bold text-[10px] uppercase tracking-widest bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                   <Check className="w-3.5 h-3.5" /> Completed
                 </div>

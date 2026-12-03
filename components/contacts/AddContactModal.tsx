@@ -33,11 +33,14 @@ export function AddContactModal({
   const [isAddingPending, setIsAddingPending] = React.useState(false);
   const queryClient = useQueryClient();
 
-  React.useEffect(() => {
-    if (isOpen) {
-      setNewContactEmail(defaultEmail);
-    }
-  }, [isOpen, defaultEmail]);
+  // Opening (or a new default while open) puts the default email in the field. Done while
+  // rendering so the previous value is never shown first.
+  const prefillKey = isOpen ? `open:${defaultEmail}` : 'closed';
+  const [seenPrefillKey, setSeenPrefillKey] = React.useState('closed');
+  if (prefillKey !== seenPrefillKey) {
+    setSeenPrefillKey(prefillKey);
+    if (isOpen) setNewContactEmail(defaultEmail);
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
