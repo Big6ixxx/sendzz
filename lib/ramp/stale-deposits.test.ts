@@ -15,7 +15,7 @@ vi.mock('@/lib/supabase/adminClient', () => {
     const q: any = {
       select: () => q,
       update: (p: Row) => ((patch = p), q),
-      insert: (r: Row) => ((insert = r), q),
+      upsert: (r: Row) => ((insert = r), q),
       delete: () => ((del = true), q),
       eq: (k: string, v: unknown) => (filters.push((r) => r[k] === v), q),
       or: () => (filters.push((r) => !r.provider || r.provider === 'paycrest'), q),
@@ -30,9 +30,10 @@ vi.mock('@/lib/supabase/adminClient', () => {
       then: (resolve: (v: unknown) => void) => {
         if (table === 'ops_alert_log') {
           if (insert) {
-            if (db.alerts.has(insert.key)) return resolve({ error: { code: '23505', message: 'duplicate' } });
+            // ON CONFLICT DO NOTHING: an existing key returns no row, and no error.
+            if (db.alerts.has(insert.key)) return resolve({ data: [], error: null });
             db.alerts.add(insert.key);
-            return resolve({ error: null });
+            return resolve({ data: [{ key: insert.key }], error: null });
           }
           if (del) db.alerts.clear();
           return resolve({ error: null });

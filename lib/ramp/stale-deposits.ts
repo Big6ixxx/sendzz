@@ -120,8 +120,14 @@ async function alertOnce(
   detail: string,
 ): Promise<boolean> {
   const key = `deposit-review:${d.id}`;
-  const { error } = await supabaseAdmin.from('ops_alert_log').insert({ key, last_sent_at: new Date().toISOString() });
-  if (error) return error.code === '23505'; // already sent: told. Anything else: try next run.
+  // ON CONFLICT DO NOTHING: an existing row comes back as no row, not as a logged Postgres error
+  // (see lib/ops/alert-cooldown).
+  const { data: claimed, error } = await supabaseAdmin
+    .from('ops_alert_log')
+    .upsert({ key, last_sent_at: new Date().toISOString() }, { onConflict: 'key', ignoreDuplicates: true })
+    .select('key');
+  if (error) return false; // try next run
+  if (!claimed?.length) return true; // already sent: told
   const { data: user } = await supabaseAdmin.from('users').select('email').eq('id', d.user_id).maybeSingle();
   const { sendDepositReviewAlert } = await import('@/lib/email/admin-alerts');
   const sent = await sendDepositReviewAlert({

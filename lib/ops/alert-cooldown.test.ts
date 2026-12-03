@@ -11,6 +11,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 let updateMatches: { key: string }[] = [];
 let updateError: { message: string } | null = null;
 let insertError: { code?: string; message: string } | null = null;
+/** The key already has a row: ON CONFLICT DO NOTHING returns no row, and no error. */
+let conflict = false;
 let lastUpdateFilters: Record<string, unknown> = {};
 let inserted: Record<string, unknown>[] = [];
 
@@ -34,9 +36,15 @@ vi.mock('@/lib/supabase/adminClient', () => {
     supabaseAdmin: {
       from: () => ({
         update: () => updateChain(),
-        insert: (row: Record<string, unknown>) => {
-          inserted.push(row);
-          return Promise.resolve({ error: insertError });
+        upsert: (row: Record<string, unknown>, opts: { onConflict?: string; ignoreDuplicates?: boolean }) => {
+          // Must be an insert that ignores the duplicate, never one that overwrites the row:
+          // overwriting would restart the cooldown on every refused claim.
+          expect(opts).toEqual({ onConflict: 'key', ignoreDuplicates: true });
+          if (!conflict && !insertError) inserted.push(row);
+          return {
+            select: () =>
+              Promise.resolve({ data: conflict || insertError ? [] : [row], error: insertError }),
+          };
         },
       }),
     },
@@ -49,6 +57,7 @@ beforeEach(() => {
   updateMatches = [];
   updateError = null;
   insertError = null;
+  conflict = false;
   lastUpdateFilters = {};
   inserted = [];
 });
@@ -71,8 +80,9 @@ describe('claimAlertSlot', () => {
   it('refuses while the cooldown is still running', async () => {
     // Nothing matched the UPDATE, and the insert hits the primary key: a row exists and is
     // too recent. This is the case that stops an hourly cron sending an hourly email.
-    insertError = { code: '23505', message: 'duplicate key' };
+    conflict = true;
     await expect(claimAlertSlot('treasury_low', 60_000)).resolves.toBe(false);
+    expect(inserted).toHaveLength(0);
   });
 
   it('refuses rather than sending when the database errors', async () => {
@@ -86,10 +96,10 @@ describe('claimAlertSlot', () => {
   it('keeps separate keys independent', async () => {
     // The urgent "payouts blocked" alert must not be swallowed by a cooldown that an earlier
     // "getting low" heads-up started.
-    insertError = { code: '23505', message: 'duplicate key' };
+    conflict = true;
     await expect(claimAlertSlot('treasury_low', 60_000)).resolves.toBe(false);
 
-    insertError = null;
+    conflict = false;
     await expect(claimAlertSlot('treasury_blocked', 60_000)).resolves.toBe(true);
   });
 });
