@@ -441,13 +441,13 @@ export function useDepositWithdraw(
   // reads the latest amount and chain without making them reasons to re-run the effect below:
   // that effect also reloads banks, rates, contacts and preferences, and typing an amount (which
   // quotes on its own, see the amount handler) must not set all of that off on every keystroke.
-  const requoteTypedAmount = useEffectEvent((isCurrent: () => boolean) => {
-    if (!quoteUsdcAmount) return;
+  // Returns the request rather than setting state, so the effect keeps its own cancellation
+  // guard on the result (see lib/ramp/institutions-race.test.ts).
+  const quoteTypedAmount = useEffectEvent(() => {
+    if (!quoteUsdcAmount) return null;
     const val = parseFloat(quoteUsdcAmount);
-    if (isNaN(val) || val <= 0) return;
-    getOffRampQuote(val, fiatCurrency, withdrawChain)
-      .then((q) => { if (isCurrent()) setQuote(q); })
-      .catch(() => {});
+    if (isNaN(val) || val <= 0) return null;
+    return getOffRampQuote(val, fiatCurrency, withdrawChain);
   });
 
   // Fetch institutions & rates when the destination changes.
@@ -558,7 +558,9 @@ export function useDepositWithdraw(
           .catch(() => { if (!cancelled) setRate(null); })
           .finally(() => { if (!cancelled) setRateLoading(false); });
 
-        requoteTypedAmount(() => !cancelled);
+        quoteTypedAmount()
+          ?.then((q) => { if (!cancelled) setQuote(q); })
+          .catch(() => {});
       }
     }
 
