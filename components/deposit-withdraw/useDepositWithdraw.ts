@@ -62,7 +62,7 @@ import { ConnectedWallet, usePrivy } from "@privy-io/react-auth";
 import { formatFiatShort, getCurrencySymbol } from "@/lib/currency-config";
 import { FIAT_ROUTING_PAD } from "@/lib/ramp/fees";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { matchContactBank } from "./contact-bank";
 import { usePinAuthorization } from "@/components/security/PinAuthorizationProvider";
 import { describeWithdrawal } from "@/lib/signing/describe";
@@ -437,6 +437,19 @@ export function useDepositWithdraw(
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
   const [pinEnabled, setPinEnabled] = useState(false);
 
+  // Re-quote the amount already typed when the destination changes. An effect event, so it
+  // reads the latest amount and chain without making them reasons to re-run the effect below:
+  // that effect also reloads banks, rates, contacts and preferences, and typing an amount (which
+  // quotes on its own, see the amount handler) must not set all of that off on every keystroke.
+  const requoteTypedAmount = useEffectEvent((isCurrent: () => boolean) => {
+    if (!quoteUsdcAmount) return;
+    const val = parseFloat(quoteUsdcAmount);
+    if (isNaN(val) || val <= 0) return;
+    getOffRampQuote(val, fiatCurrency, withdrawChain)
+      .then((q) => { if (isCurrent()) setQuote(q); })
+      .catch(() => {});
+  });
+
   // Fetch institutions & rates when the destination changes.
   useEffect(() => {
     // Every response below belongs to ONE destination, and only the latest may land.
@@ -545,14 +558,7 @@ export function useDepositWithdraw(
           .catch(() => { if (!cancelled) setRate(null); })
           .finally(() => { if (!cancelled) setRateLoading(false); });
 
-        if (quoteUsdcAmount) {
-          const val = parseFloat(quoteUsdcAmount);
-          if (!isNaN(val) && val > 0) {
-            getOffRampQuote(val, fiatCurrency, withdrawChain)
-              .then((q) => { if (!cancelled) setQuote(q); })
-              .catch(() => {});
-          }
-        }
+        requoteTypedAmount(() => !cancelled);
       }
     }
 
@@ -731,7 +737,9 @@ export function useDepositWithdraw(
       }
     }, 500);
     return () => clearTimeout(timeout);
-  }, [bankDetails.accountNumber, bankDetails.bankCode, bankDetails.accountName, recipientNameNeeded, verifyingBank, handleVerifyBank]);
+    // The whole object, since the whole object is what gets verified. A change to a field the
+    // guard ignores (bankName) only restarts the 500ms debounce; the guard still decides.
+  }, [bankDetails, recipientNameNeeded, verifyingBank, handleVerifyBank]);
 
   const refreshOnRampRequirement = useCallback(() => {
     const request = ++onRampRequest.current;
