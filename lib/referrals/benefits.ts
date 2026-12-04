@@ -59,7 +59,12 @@ export type BenefitKind = 'waiver_volume' | 'fee_credit';
  * a counter that eventually disagrees with it, and the disagreement surfaces as a user being
  * charged for something they were told was free.
  */
-export async function benefitBalance(userId: string, kind: BenefitKind): Promise<number> {
+export async function benefitBalance(
+  userId: string,
+  kind: BenefitKind,
+  /** Throw on a failed read instead of answering zero, for a caller that must tell the two apart. */
+  opts: { strict?: boolean } = {},
+): Promise<number> {
   const { data, error } = await supabaseAdmin
     .from('referral_benefits')
     .select('delta_usdc')
@@ -68,6 +73,7 @@ export async function benefitBalance(userId: string, kind: BenefitKind): Promise
     .eq('status', 'active');
 
   if (error) {
+    if (opts.strict) throw new Error(`could not read benefit balance: ${error.message}`);
     console.error('[Referrals] could not read benefit balance:', error.message);
     // Zero, not "unknown". A balance we cannot read must not waive a fee we then never
     // collected — the safe failure is charging normally and the user asking why.
@@ -179,10 +185,10 @@ export async function grantMilestoneCredit(params: {
 }
 
 /** Both balances in one read, for the caller that needs to price something. */
-export async function benefitBalances(userId: string): Promise<BenefitBalances> {
+export async function benefitBalances(userId: string, opts: { strict?: boolean } = {}): Promise<BenefitBalances> {
   const [waiverVolumeUsdc, feeCreditUsdc] = await Promise.all([
-    benefitBalance(userId, 'waiver_volume'),
-    benefitBalance(userId, 'fee_credit'),
+    benefitBalance(userId, 'waiver_volume', opts),
+    benefitBalance(userId, 'fee_credit', opts),
   ]);
   return { waiverVolumeUsdc, feeCreditUsdc };
 }
@@ -200,6 +206,8 @@ export async function resolveWithdrawalFee(params: {
   volumeUsdc: number;
   feePercent: number;
 }): Promise<AppliedBenefits> {
+  // A failed read prices the full fee. A waiver is only ever granted from balances read now:
+  // older ones may already have been spent by another withdrawal.
   return applyBenefits({
     volumeUsdc: params.volumeUsdc,
     feePercent: params.feePercent,

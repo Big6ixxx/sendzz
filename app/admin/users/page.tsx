@@ -15,6 +15,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useMemo, useState } from 'react';
 
 import { getAdminUsers } from '@/lib/supabase/admin';
+import { ADMIN_QUERY_CACHE } from '@/lib/admin/query-cache';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -60,6 +61,8 @@ function UserDirectory() {
 
   const { data: users, isLoading } = useQuery({
     queryKey: ['admin-users', adminUser?.email?.address],
+    // Whole-table reads: cached, not refetched on every tab focus (database egress).
+    ...ADMIN_QUERY_CACHE,
     queryFn: async () => {
       if (!adminUser?.email?.address) return [];
       return getAdminUsers((await getAccessToken()) ?? undefined);

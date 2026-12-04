@@ -53,8 +53,11 @@ import { privySolanaAddress } from '@/lib/solana/privy-address';
  */
 const INIT_RETRIES = 5;
 
-/** Waits before each re-registration of a Solana wallet Privy had not confirmed yet. */
-const SOLANA_REGISTRATION_RETRY_MS = [3_000, 10_000, 30_000];
+/**
+ * When to ask the server again to save a wallet Privy had not confirmed yet (EVM or Solana).
+ * Spread over about ten minutes; past that the reconcile cron fills it in from Privy.
+ */
+const REGISTRATION_RETRY_MS = [3_000, 10_000, 30_000, 60_000, 120_000, 300_000];
 
 export default function Dashboard() {
   const { ready, authenticated, user } = usePrivy();
@@ -78,6 +81,8 @@ export default function Dashboard() {
   const portfolioAddress = smartAddress || rememberedSmartAddress;
   /** The addresses registered (or being registered) with the server, so it happens once. */
   const registeredRef = useRef("");
+  // Which run of the registration effect holds that claim, so only its owner ever releases it.
+  const claimRef = useRef<object | null>(null);
   /** Bumped to derive the smart account again after a failure (see INIT_RETRIES). */
   const [initAttempt, setInitAttempt] = useState(0);
   // Lookup only (Stellar is opt-in) — see hooks/useStellarWallet.
@@ -167,6 +172,19 @@ export default function Dashboard() {
   }, [ready, authenticated, router]);
 
   useEffect(() => {
+    // Set when this run of the effect is replaced or the page unmounts, to stop its retries.
+    let cancelled = false;
+    // This run's claim on the registration, and whether it is still unconfirmed. An unconfirmed
+    // claim is released when the run ends, so the next run registers (and retries) for itself;
+    // a confirmed one is kept, so the same registration is not sent again.
+    const myClaim = {};
+    let unconfirmed = false;
+    const release = () => {
+      if (claimRef.current !== myClaim) return;
+      registeredRef.current = "";
+      claimRef.current = null;
+    };
+
     async function initAccount() {
       try {
         const embeddedWallet = wallets.find(
@@ -183,6 +201,8 @@ export default function Dashboard() {
           // Claimed before the call, so a re-render while it is in flight does not send it
           // again, and released if it fails, so the next render retries.
           registeredRef.current = registration;
+          claimRef.current = myClaim;
+          unconfirmed = true;
           // The referral code this browser picked up from a `?ref=` link, handed over at the
           // first moment there is an account to attribute it to. Cleared either way: if it
           // was not honoured now it never will be, and retrying the same decision on every
@@ -195,15 +215,21 @@ export default function Dashboard() {
             solanaAddress: embeddedSolWallet?.address,
             referralCode,
           })
-            .then(({ solanaPending }) => {
+            .then(({ solanaPending, evmPending }) => {
               if (referralCode) clearReferral();
-              // Privy had not confirmed the new Solana wallet yet; ask again shortly.
-              if (solanaPending && embeddedSolWallet?.address) {
-                void retrySolanaRegistration(address, embeddedSolWallet.address);
+              // This run ended while the call was out; the claim is already released and the
+              // run that replaced it registers for itself.
+              if (cancelled) return;
+              // Privy had not confirmed a new wallet yet; ask again shortly.
+              if (evmPending || (solanaPending && embeddedSolWallet?.address)) {
+                void retryRegistration(address, embeddedSolWallet?.address);
+              } else {
+                unconfirmed = false;
               }
             })
             .catch((err) => {
-              if (registeredRef.current === registration) registeredRef.current = "";
+              unconfirmed = false;
+              release();
               console.error(err);
             });
         }
@@ -215,18 +241,27 @@ export default function Dashboard() {
       }
     }
 
-    /** Re-sends the registration until the Solana wallet is confirmed, a few times at most. */
-    async function retrySolanaRegistration(address: string, solanaAddress: string) {
-      for (const delayMs of SOLANA_REGISTRATION_RETRY_MS) {
+    /** Re-sends the registration until both wallets are confirmed, a few times at most. */
+    async function retryRegistration(address: string, solanaAddress: string | undefined) {
+      for (const delayMs of REGISTRATION_RETRY_MS) {
         await new Promise((r) => setTimeout(r, delayMs));
+        // A newer run of this effect took over (or the page closed): it registers for itself.
+        if (cancelled) return;
         try {
-          const { solanaPending } = await registerMyAddresses({ address, solanaAddress });
-          if (!solanaPending) return;
+          const { solanaPending, evmPending } = await registerMyAddresses({ address, solanaAddress });
+          if (!evmPending && (!solanaPending || !solanaAddress)) {
+            unconfirmed = false;
+            return;
+          }
         } catch (err) {
-          console.error("[Dashboard] Solana registration retry failed:", err);
+          console.error("[Dashboard] Wallet registration retry failed:", err);
         }
       }
-      // Still unconfirmed: the reconcile cron fills it in from Privy (lib/supabase/solana-address).
+      // Still unconfirmed: the reconcile cron fills both in from Privy
+      // (lib/supabase/solana-address, lib/supabase/smart-account-address). The claim is released
+      // too, so the next time this effect runs it registers again instead of assuming it is done.
+      unconfirmed = false;
+      release();
     }
 
     async function fetchSecurityPrefs() {
@@ -254,6 +289,12 @@ export default function Dashboard() {
       initAccount();
       fetchSecurityPrefs();
     }
+    return () => {
+      cancelled = true;
+      // Unfinished work, the first call or its retries, is handed to the next run: releasing the
+      // claim makes it register again even when its registration is the same one.
+      if (unconfirmed) release();
+    };
     // Keyed on the addresses and email, not on the `wallets` and `user` objects: those are new
     // objects on many renders, and each one re-derived the smart account (a chain call),
     // re-registered it and refetched the security settings.

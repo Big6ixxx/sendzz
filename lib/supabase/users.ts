@@ -28,7 +28,9 @@
  * reachable only from server code that has already decided the caller may act.
  */
 
-import { privySolanaWallets, requireUser } from '@/lib/auth/session';
+import { privyEthereumWallets, privySolanaWallets, requireUser } from '@/lib/auth/session';
+import { smartAddressOf } from '@/lib/web3/smart-address';
+import { isAddress } from 'viem';
 import { RATE_LIMITS, checkRateLimit } from '@/lib/security/rate-limit';
 import {
   readSmartAccountAddress,
@@ -42,13 +44,18 @@ import { attributeReferral } from '@/lib/referrals/attribution';
  *
  * Called on every dashboard load once the smart account address has been derived. Idempotent:
  * the same addresses written twice is a no-op upsert.
+ *
+ * Every address is verified before it is saved; none is taken on the client's word. The EVM
+ * smart account must be the one Circle derives from one of this user's own Privy wallets, and
+ * the Solana wallet must be one Privy holds for them. Stellar is not accepted here at all: the
+ * wallet is created server side by /api/stellar/provision, which saves Privy's own address.
+ *
+ * These columns are what a withdrawal's funds check reads, where refunds go, and what deposit
+ * scanning credits, so a claimed address would let an account borrow somebody else's balance.
  */
 export async function registerMyAddresses(input: {
   address: string;
   solanaAddress?: string;
-  stellarAddress?: string;
-  stellarWalletId?: string;
-  stellarSignerGranted?: boolean;
   /**
    * The referral code this browser was carrying, if any. Honoured only for an account with no
    * referrer yet — see lib/referrals/attribution.ts, and migration 054 where the database
@@ -56,16 +63,22 @@ export async function registerMyAddresses(input: {
    */
   referralCode?: string | null;
   accessToken?: string;
-}): Promise<{ solanaPending: boolean }> {
+}): Promise<{ solanaPending: boolean; evmPending: boolean }> {
   const { email, privyUserId } = await requireUser(input.accessToken);
-  const solana = await verifiedSolanaAddress(privyUserId, input.solanaAddress);
+  // Verification can cost a fresh Privy lookup and on-chain derivations per call, so a caller
+  // looping on it must not be able to spend Privy's limits for everyone.
+  {
+    const limit = await checkRateLimit(RATE_LIMITS.addressRegister, email);
+    if (!limit.allowed) throw new Error('Too many requests. Please wait a few minutes and try again.');
+  }
+  const [evm, solana] = await Promise.all([
+    verifiedSmartAddress(privyUserId, input.address),
+    verifiedSolanaAddress(privyUserId, input.solanaAddress),
+  ]);
 
   const userId = await writeUserAddresses(email, {
-    smartAccountAddress: input.address,
+    smartAccountAddress: evm.address,
     solanaAddress: solana.address,
-    stellarAddress: input.stellarAddress,
-    stellarWalletId: input.stellarWalletId,
-    stellarSignerGranted: input.stellarSignerGranted,
   });
 
   // After the row exists, never before. Attribution never throws — a referral that fails to
@@ -74,7 +87,55 @@ export async function registerMyAddresses(input: {
     await attributeReferral({ userId, code: input.referralCode });
   }
 
-  return { solanaPending: solana.pending };
+  return { solanaPending: solana.pending, evmPending: evm.pending };
+}
+
+/**
+ * The EVM smart account address to store (undefined leaves the stored one alone), and whether
+ * it was dropped only because it could not be confirmed YET.
+ *
+ * Saved only when it is the Circle smart account of one of this user's own embedded Privy
+ * wallets, worked out here the same way the browser does (`getCircleAddress`). Anything else is
+ * dropped rather than thrown, as for Solana: registration runs on every dashboard load.
+ *
+ * `pending`: Privy could not be asked, or a wallet made moments ago is not on its server yet,
+ * so the caller asks again.
+ */
+async function verifiedSmartAddress(
+  privyUserId: string,
+  claimed: string,
+): Promise<{ address?: string; pending: boolean }> {
+  if (!isAddress(claimed)) {
+    console.warn('[Users] Claimed smart account is not an address; not saved.');
+    return { pending: false };
+  }
+  const want = claimed.toLowerCase();
+  const match = async (owners: string[]) => {
+    for (const owner of owners) {
+      const smart = await smartAddressOf(owner);
+      if (smart.toLowerCase() === want) return smart;
+    }
+    return undefined;
+  };
+  try {
+    let owners = await privyEthereumWallets(privyUserId);
+    let found = await match(owners);
+    if (!found) {
+      owners = await privyEthereumWallets(privyUserId, { fresh: true });
+      found = await match(owners);
+    }
+    if (found) return { address: found, pending: false };
+    if (owners.length) {
+      // This user's wallets are known and none of them owns the claimed account. Not a timing
+      // problem, so not worth asking again.
+      console.warn(`[Users] Claimed smart account ${claimed} is not owned by Privy user ${privyUserId}; not saved.`);
+      return { pending: false };
+    }
+    console.warn('[Users] No embedded EVM wallet on Privy for this user (yet); smart account not saved.');
+  } catch (err) {
+    console.warn('[Users] Could not verify the smart account; not saved this time:', (err as Error).message);
+  }
+  return { pending: true };
 }
 
 /**
@@ -107,22 +168,6 @@ async function verifiedSolanaAddress(
     console.warn('[Users] Could not verify Solana address; not saved this time:', (err as Error).message);
   }
   return { pending: true };
-}
-
-/** Record the signed-in user's own Stellar wallet. */
-export async function registerMyStellarAddress(input: {
-  stellarAddress: string;
-  stellarWalletId: string;
-  stellarSignerGranted?: boolean;
-  accessToken?: string;
-}): Promise<void> {
-  const { email } = await requireUser(input.accessToken);
-
-  await writeUserAddresses(email, {
-    stellarAddress: input.stellarAddress,
-    stellarWalletId: input.stellarWalletId,
-    stellarSignerGranted: input.stellarSignerGranted,
-  });
 }
 
 /**

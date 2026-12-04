@@ -290,6 +290,16 @@ export async function GET(req: Request) {
     return 0;
   });
 
+  // ── Users with no EVM smart account on their row ───────────────────────────
+  //
+  // Same idea for EVM: a smart account Privy could not confirm at sign-up is derived here from
+  // the user's Privy wallet; see lib/supabase/smart-account-address.
+  const { backfillSmartAccounts } = await import('@/lib/supabase/smart-account-address');
+  const smartAccountsBackfilled = await backfillSmartAccounts().catch((e) => {
+    console.error('[Reconcile] smart account backfill failed:', e instanceof Error ? e.message : e);
+    return 0;
+  });
+
   // ── Stellar and Solana: swept every run until their webhook is set ─────────
   const [stellar, solana] = await Promise.all([sweepRail('stellar'), sweepRail('solana')]);
 
@@ -348,6 +358,7 @@ export async function GET(req: Request) {
     sends,
     sessionsPruned,
     solanaBackfilled,
+    smartAccountsBackfilled,
     refundsOutstanding: { count: owed?.length ?? 0, totalUsdc: owedTotal },
     stranded: stranded?.length ?? 0,
   });

@@ -6,6 +6,7 @@ import { useQuery } from '@tanstack/react-query';
 import { RefreshCw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { getAdminAnalytics, getAdminStats } from '@/lib/supabase/admin';
+import { ADMIN_QUERY_CACHE } from '@/lib/admin/query-cache';
 import { AdminStatCards } from './components/AdminStatCards';
 import { AdminCharts } from './components/AdminCharts';
 import { AdminActivityBreakdown } from './components/AdminActivityBreakdown';
@@ -20,12 +21,16 @@ export default function AdminOverview() {
     refetch: refetchStats,
   } = useQuery({
     queryKey: ['admin-stats', user?.email?.address],
+    // Whole-table reads: cached, not refetched on every tab focus (database egress).
+    ...ADMIN_QUERY_CACHE,
     queryFn: async () => getAdminStats((await getAccessToken()) ?? undefined),
     enabled: !!user?.email?.address,
   });
 
   const { data: analytics, isLoading: analyticsLoading } = useQuery({
     queryKey: ['admin-analytics', user?.email?.address, period],
+    // Whole-table reads: cached, not refetched on every tab focus (database egress).
+    ...ADMIN_QUERY_CACHE,
     queryFn: async () => getAdminAnalytics(period, (await getAccessToken()) ?? undefined),
     enabled: !!user?.email?.address,
   });

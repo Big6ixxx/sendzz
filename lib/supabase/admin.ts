@@ -28,6 +28,46 @@ export async function checkIsAdmin(accessToken?: string): Promise<boolean> {
   return (await getAdminSession(accessToken)) !== null;
 }
 
+/**
+ * Every row of a query, read a page at a time.
+ *
+ * The database API returns at most 1000 rows per request, silently. The admin reads below load
+ * whole tables and add them up in code, so past 1000 rows they were quietly dropping the rest:
+ * withdrawals passed 1000 and the dashboard's volume fell short of the explore page's by the
+ * missing rows.
+ *
+ * Paged by id, each page starting after the last id seen (`afterId`), never by offset: a row
+ * inserted mid-read shifts every later offset, which showed a row twice and counted it twice.
+ * The query must select `id`. Any order the caller wants is applied in code afterwards.
+ *
+ * A failed page throws. Returning the pages read so far gave totals that looked right and were
+ * short, with nothing on the dashboard to say so.
+ */
+const PAGE_SIZE = 1000;
+async function readAll<T extends { id: string | number }>(
+  page: (after: string | null) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+): Promise<{ data: T[]; error: null }> {
+  const rows: T[] = [];
+  let after: string | null = null;
+  for (;;) {
+    const { data, error } = await page(after);
+    if (error) throw new Error(`Admin read failed: ${error.message}`);
+    // Only an empty page ends the read. A short one is not proof of the end: the server may cap
+    // pages below PAGE_SIZE, and stopping there would drop the rest without a word.
+    if (!data?.length) return { data: rows, error: null };
+    rows.push(...data);
+    after = String(data[data.length - 1]!.id);
+  }
+}
+
+type KeysetQuery = { gt(column: string, value: string): KeysetQuery; order(column: string): KeysetQuery; limit(n: number): KeysetQuery };
+/** One page of `query` for `readAll`: ordered by id, starting after `after`. */
+function afterId<Q>(query: Q, after: string | null): Q {
+  let q = query as unknown as KeysetQuery;
+  if (after !== null) q = q.gt('id', after);
+  return q.order('id').limit(PAGE_SIZE) as unknown as Q;
+}
+
 export async function getAdminStats(accessToken?: string) {
   await requireAdmin(accessToken);
 
@@ -44,15 +84,15 @@ export async function getAdminStats(accessToken?: string) {
     { data: activeB },
     { data: b },
   ] = await Promise.all([
-    supabaseAdmin.from('deposits').select('amount_usdc, status'),
-    supabaseAdmin.from('withdrawals').select('amount_usdc, status'),
-    supabaseAdmin.from('transfers').select('amount, status'),
+    readAll((after) => afterId(supabaseAdmin.from('deposits').select('id, amount_usdc, status'), after)),
+    readAll((after) => afterId(supabaseAdmin.from('withdrawals').select('id, amount_usdc, status'), after)),
+    readAll((after) => afterId(supabaseAdmin.from('transfers').select('id, amount, status'), after)),
     supabaseAdmin.from('users').select('*', { count: 'exact', head: true }),
-    supabaseAdmin.from('deposits').select('user_id').gte('created_at', last24h),
-    supabaseAdmin.from('withdrawals').select('user_id').gte('created_at', last24h),
-    supabaseAdmin.from('transfers').select('sender_id, recipient_id').gte('created_at', last24h),
-    supabaseAdmin.from('bridge_transactions').select('user_id').gte('created_at', last24h),
-    supabaseAdmin.from('bridge_transactions').select('amount, attestation_status'),
+    readAll((after) => afterId(supabaseAdmin.from('deposits').select('id, user_id').gte('created_at', last24h), after)),
+    readAll((after) => afterId(supabaseAdmin.from('withdrawals').select('id, user_id').gte('created_at', last24h), after)),
+    readAll((after) => afterId(supabaseAdmin.from('transfers').select('id, sender_id, recipient_id').gte('created_at', last24h), after)),
+    readAll((after) => afterId(supabaseAdmin.from('bridge_transactions').select('id, user_id').gte('created_at', last24h), after)),
+    readAll((after) => afterId(supabaseAdmin.from('bridge_transactions').select('id, amount, attestation_status'), after)),
   ]);
 
   const activeUserIds = new Set([
@@ -117,10 +157,10 @@ export async function getAdminTransactions(
 
   const [{ data: transfers }, { data: deposits }, { data: withdrawals }, { data: bridges }] =
     await Promise.all([
-      applyDateFilter(supabaseAdmin.from('transfers').select('*').order('created_at', { ascending: false })),
-      applyDateFilter(supabaseAdmin.from('deposits').select('*').order('created_at', { ascending: false })),
-      applyDateFilter(supabaseAdmin.from('withdrawals').select('*').order('created_at', { ascending: false })),
-      applyDateFilter(supabaseAdmin.from('bridge_transactions').select('*').order('created_at', { ascending: false })),
+      readAll((after) => afterId(applyDateFilter(supabaseAdmin.from('transfers').select('*')), after)),
+      readAll((after) => afterId(applyDateFilter(supabaseAdmin.from('deposits').select('*')), after)),
+      readAll((after) => afterId(applyDateFilter(supabaseAdmin.from('withdrawals').select('*')), after)),
+      readAll((after) => afterId(applyDateFilter(supabaseAdmin.from('bridge_transactions').select('*')), after)),
     ]);
 
   const all: AdminTransaction[] = [
@@ -136,18 +176,18 @@ export async function getAdminTransactions(
 export async function getAdminUsers(accessToken?: string) {
   await requireAdmin(accessToken);
 
-  const { data: users, error } = await supabaseAdmin
-    .from('users')
-    .select('*')
-    .order('created_at', { ascending: false });
+  const { data: users } = await readAll((after) =>
+    afterId(supabaseAdmin.from('users').select('*'), after),
+  );
 
-  if (error) throw error;
+  // Newest account first, as the list has always shown.
+  users.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
 
   const [{ data: d }, { data: w }, { data: t }, { data: b }] = await Promise.all([
-    supabaseAdmin.from('deposits').select('user_id, amount_usdc, status'),
-    supabaseAdmin.from('withdrawals').select('user_id, amount_usdc, status'),
-    supabaseAdmin.from('transfers').select('sender_id, sender_email, recipient_id, recipient_email, amount, status'),
-    supabaseAdmin.from('bridge_transactions').select('user_id, amount, attestation_status'),
+    readAll((after) => afterId(supabaseAdmin.from('deposits').select('id, user_id, amount_usdc, status'), after)),
+    readAll((after) => afterId(supabaseAdmin.from('withdrawals').select('id, user_id, amount_usdc, status'), after)),
+    readAll((after) => afterId(supabaseAdmin.from('transfers').select('id, sender_id, sender_email, recipient_id, recipient_email, amount, status'), after)),
+    readAll((after) => afterId(supabaseAdmin.from('bridge_transactions').select('id, user_id, amount, attestation_status'), after)),
   ]);
 
   return users.map((user) => {
@@ -288,11 +328,11 @@ export async function getAdminAnalytics(
 
   const [{ data: transfers }, { data: deposits }, { data: withdrawals }, { data: bridges }, { data: newUsers }] =
     await Promise.all([
-      supabaseAdmin.from('transfers').select('amount, status, created_at').gte('created_at', startDateIso),
-      supabaseAdmin.from('deposits').select('amount_usdc, status, created_at').gte('created_at', startDateIso),
-      supabaseAdmin.from('withdrawals').select('amount_usdc, status, created_at').gte('created_at', startDateIso),
-      supabaseAdmin.from('bridge_transactions').select('amount, attestation_status, created_at').gte('created_at', startDateIso),
-      supabaseAdmin.from('users').select('created_at').gte('created_at', startDateIso),
+      readAll((after) => afterId(supabaseAdmin.from('transfers').select('id, amount, status, created_at').gte('created_at', startDateIso), after)),
+      readAll((after) => afterId(supabaseAdmin.from('deposits').select('id, amount_usdc, status, created_at').gte('created_at', startDateIso), after)),
+      readAll((after) => afterId(supabaseAdmin.from('withdrawals').select('id, amount_usdc, status, created_at').gte('created_at', startDateIso), after)),
+      readAll((after) => afterId(supabaseAdmin.from('bridge_transactions').select('id, amount, attestation_status, created_at').gte('created_at', startDateIso), after)),
+      readAll((after) => afterId(supabaseAdmin.from('users').select('id, created_at').gte('created_at', startDateIso), after)),
     ]);
 
   const chartData: Record<string, { date: string; volume: number; users: number }> = {};
@@ -474,7 +514,14 @@ export async function getStuckWithdrawals(accessToken?: string): Promise<AdminSt
 
   const userIds = Array.from(new Set(rows.map((r) => r.user_id)));
   const [{ data: users }, { data: contactRows }] = await Promise.all([
-    supabaseAdmin.from('users').select('id, email').in('id', userIds),
+    // Emails are only labels here. If they cannot be read the list still shows, without them:
+    // an admin needs the stuck withdrawals most when the database is struggling.
+    readAll((after) => afterId(supabaseAdmin.from('users').select('id, email').in('id', userIds), after)).catch(
+      (e: Error) => {
+        console.error('[Admin] getStuckWithdrawals: user emails unreadable:', e.message);
+        return { data: [] as { id: string; email: string }[], error: null };
+      },
+    ),
     supabaseAdmin
       .from('bank_contacts')
       .select('user_id, bank_name, bank_code, account_number, account_name')

@@ -174,6 +174,55 @@ export class AuthorizationError extends Error {
   }
 }
 
+/** The signed-in caller a token must belong to: their account row and login session. */
+async function authorizingCaller(accessToken?: string) {
+  const identity = await getVerifiedIdentity(accessToken);
+  if (!identity) throw new AuthorizationError();
+  const { data: user } = await supabaseAdmin
+    .from('users')
+    .select('id')
+    .eq('email', identity.email)
+    .maybeSingle();
+  if (!user?.id) throw new AuthorizationError();
+  return { user: user as { id: string }, identity };
+}
+
+/**
+ * Whether `consumeAuthorization` would accept this token right now, WITHOUT spending it.
+ *
+ * For a caller that must do expensive work before spending the token, such as reading balances
+ * on chain before a withdrawal, and wants to refuse a missing or made-up token first, so a script
+ * with an open session cannot make it do that work for free. Throws `AuthorizationError` exactly
+ * when the token is not live. The real decision is still `consumeAuthorization`, which spends it.
+ */
+export async function assertAuthorizationLive(params: {
+  token: string | undefined | null;
+  purpose: AuthorizationPurpose;
+  payload: AuthorizationPayload;
+  accessToken?: string;
+}): Promise<void> {
+  const { token, purpose, payload, accessToken } = params;
+  if (!token) throw new AuthorizationError();
+  const { user, identity } = await authorizingCaller(accessToken);
+
+  const { data: live, error } = await supabaseAdmin
+    .from('transaction_authorizations')
+    .select('id')
+    .eq('token_hash', tokenHash(token))
+    .eq('user_id', user.id)
+    .eq('session_id', identity.sessionId)
+    .eq('purpose', purpose)
+    .eq('payload_hash', payloadHash(purpose, payload))
+    .is('consumed_at', null)
+    .gt('expires_at', new Date().toISOString())
+    .limit(1);
+  if (error) {
+    console.error('[TxAuth] could not check authorization:', error.message);
+    throw new AuthorizationError('Could not verify your PIN authorisation. Please try again.');
+  }
+  if (!live?.length) throw new AuthorizationError();
+}
+
 /**
  * Spend an authorisation for an operation, or refuse.
  *
@@ -193,16 +242,7 @@ export async function consumeAuthorization(params: {
   const { token, purpose, payload, accessToken } = params;
 
   if (!token) throw new AuthorizationError();
-
-  const identity = await getVerifiedIdentity(accessToken);
-  if (!identity) throw new AuthorizationError();
-
-  const { data: user } = await supabaseAdmin
-    .from('users')
-    .select('id')
-    .eq('email', identity.email)
-    .maybeSingle();
-  if (!user?.id) throw new AuthorizationError();
+  const { user, identity } = await authorizingCaller(accessToken);
 
   // One statement decides everything, and it is the statement that spends the token.
   //

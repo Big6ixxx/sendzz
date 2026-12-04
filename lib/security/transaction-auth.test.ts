@@ -20,6 +20,12 @@ let updateResult: { data: { id: string }[] | null; error: { message: string } | 
 };
 let insertError: { message: string } | null = null;
 let currentUserRow: { id: string } | null = { id: 'user-1' };
+const selectFilters: Record<string, unknown> = {};
+let selectResult: { data: { id: string }[] | null; error: { message: string } | null } = {
+  data: [{ id: 'auth-row' }],
+  error: null,
+};
+let updateCalls = 0;
 
 vi.mock('@/lib/supabase/adminClient', () => {
   /** Records every `.eq()`/`.is()`/`.gt()` so a test can assert what the UPDATE filtered on. */
@@ -46,15 +52,32 @@ vi.mock('@/lib/supabase/adminClient', () => {
     supabaseAdmin: {
       from: (table: string) => ({
         insert: () => Promise.resolve({ error: insertError }),
-        update: () => updateChain(),
-        select: () => ({
-          eq: () => ({
+        update: () => {
+          updateCalls++;
+          return updateChain();
+        },
+        select: () => {
+          const chain = {
+            eq: (col: string, val: unknown) => {
+              if (table !== 'users') selectFilters[col] = val;
+              return chain;
+            },
+            is: (col: string, val: unknown) => {
+              selectFilters[`is:${col}`] = val;
+              return chain;
+            },
+            gt: (col: string, val: unknown) => {
+              selectFilters[`gt:${col}`] = val;
+              return chain;
+            },
+            limit: () => Promise.resolve(selectResult),
             maybeSingle: () =>
               Promise.resolve({
                 data: table === 'users' ? currentUserRow : null,
               }),
-          }),
-        }),
+          };
+          return chain;
+        },
       }),
     },
   };
@@ -71,6 +94,7 @@ vi.mock('@/lib/auth/session', () => ({
 
 import {
   AuthorizationError,
+  assertAuthorizationLive,
   consumeAuthorization,
   mintAuthorization,
   payloadHash,
@@ -85,6 +109,46 @@ beforeEach(() => {
   updateResult = { data: [{ id: 'auth-row' }], error: null };
   insertError = null;
   currentUserRow = { id: 'user-1' };
+  for (const key of Object.keys(selectFilters)) delete selectFilters[key];
+  selectResult = { data: [{ id: 'auth-row' }], error: null };
+  updateCalls = 0;
+});
+
+describe('assertAuthorizationLive', () => {
+  const params = {
+    token: 'tok',
+    purpose: 'withdrawal' as const,
+    payload: { destination: '0123456789', amount: 25, chain: 'base' },
+  };
+
+  it('accepts a live token without spending it', async () => {
+    await expect(assertAuthorizationLive(params)).resolves.toBeUndefined();
+    expect(updateCalls).toBe(0);
+  });
+
+  it('checks the same binding the spend does', async () => {
+    await assertAuthorizationLive(params);
+    expect(selectFilters).toMatchObject({
+      user_id: 'user-1',
+      session_id: 'session-1',
+      purpose: 'withdrawal',
+      payload_hash: payloadHash('withdrawal', params.payload),
+      'is:consumed_at': null,
+    });
+    expect(selectFilters['gt:expires_at']).toBeTruthy();
+  });
+
+  it('refuses a missing, unknown or spent token', async () => {
+    await expect(assertAuthorizationLive({ ...params, token: '' })).rejects.toBeInstanceOf(AuthorizationError);
+    selectResult = { data: [], error: null };
+    await expect(assertAuthorizationLive(params)).rejects.toBeInstanceOf(AuthorizationError);
+  });
+
+  it('refuses rather than passes when the database errors', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    selectResult = { data: null, error: { message: 'db down' } };
+    await expect(assertAuthorizationLive(params)).rejects.toBeInstanceOf(AuthorizationError);
+  });
 });
 
 describe('payloadHash', () => {

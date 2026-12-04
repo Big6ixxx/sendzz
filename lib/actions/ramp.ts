@@ -9,9 +9,10 @@ import { resolvePayoutFiat } from "@/lib/ramp/payout-figure";
 import { kycGuard } from "@/lib/kyc/guard";
 import { reverificationUnderWay, verifiedIdentityOf, verifiedRecordOf } from "@/lib/kyc/verified-identity";
 import { buildOnRampCustomer, type OnRampKycNeed } from "@/lib/ramp/onramp-kyc";
-import { consumeAuthorization } from "@/lib/security/transaction-auth";
+import { assertAuthorizationLive, consumeAuthorization } from "@/lib/security/transaction-auth";
 import { bankAccountProblem } from "@/lib/ramp/bank-account";
 import { benefitBalances, resolveWithdrawalFee, spendBenefits } from "@/lib/referrals/benefits";
+import { applyBenefits } from "@/lib/referrals/benefit-math";
 import type { BenefitBalances } from "@/lib/referrals/benefit-math";
 import { supabaseAdmin } from "@/lib/supabase/adminClient";
 import type {
@@ -565,6 +566,10 @@ export async function executeOffRamp(params: {
   const accountProblem = bankAccountProblem(params.fiatCurrency, params.bank.accountNumber);
   if (accountProblem) throw new Error(accountProblem);
 
+  if (!(params.amountUsdc > 0) || !Number.isFinite(params.amountUsdc)) {
+    throw new Error("Enter an amount to withdraw.");
+  }
+
   // Constrain to providers that can settle on the chosen network.
   const eligible = await Ramp.offRampProviderOrder(params.fiatCurrency, params.network);
   // The provider that priced the reviewed quote is the one that pays: switching here would pay
@@ -573,6 +578,76 @@ export async function executeOffRamp(params: {
   // before the PIN below, so a price that is already unusable does not spend it.
   const pinned = params.quotedBy;
   if (pinned && !eligible.includes(pinned)) return { requote: true, unavailable: pinned };
+
+  // ── Funds ───────────────────────────────────────────────────────────────
+  //
+  // The account must actually hold what this withdrawal will send, read on chain from the
+  // addresses WE hold for it, before a provider order or a ledger row exists. Without this, an
+  // empty wallet still opened an order and wrote a `processing` row that later failed in public;
+  // the browser's own balance check ran only after both existed, and a caller skipping our UI
+  // skipped it. Before the PIN, so a refusal here does not spend it.
+  //
+  // The total is estimated the way the order will be built: the base, the platform fee after any
+  // referral waiver or credit (read only, nothing is spent here), and the corridor fee the user
+  // confirmed. The cheapest candidate provider's fee is used, so an estimate never refuses a
+  // withdrawal some provider could settle. In fiat mode the USDC figure is the quote's, and the
+  // provider's order can ask for slightly more when its rate has moved. It is not checked again
+  // once the order exists: a refusal there would spend the PIN and strand an unrecorded order at
+  // the provider. The browser's exact check before the transfer covers both gaps.
+  //
+  // Refuses only on a confirmed shortfall or a missing wallet; an unreadable chain is let through
+  // (see `refuses`). Two withdrawals opened at once from separate tabs can each see the whole
+  // balance; the browser's transfer-time check catches the second, and nothing else here could
+  // without a per-user lock.
+  const candidates = pinned ? [pinned] : eligible;
+  // No provider for this corridor: say that, rather than a funds message that is beside the point.
+  if (candidates.length === 0) {
+    throw new Error("Withdrawals to this currency aren't available right now. Please try again later.");
+  }
+  // The PIN authorisation is checked (not spent) first: the funds check reads chains and Privy,
+  // and a caller without a live authorisation must not get that work done for free.
+  await assertAuthorizationLive({
+    token: params.authorization,
+    purpose: 'withdrawal',
+    payload: {
+      destination: params.bank.accountNumber,
+      amount: params.amountUsdc,
+      chain: params.network,
+    },
+    accessToken: params.accessToken,
+  });
+  {
+    const percent = Math.min(...candidates.map((p) => getProviderFee(p, params.fiatCurrency).percent));
+    // Priced with the user's referral waiver and credit, as the order will be. If those cannot be
+    // read, the fee is left out: pricing it at the full rate would refuse a referee whose fee is
+    // in fact waived, and this check only refuses on what it knows for certain.
+    let platformFee = 0;
+    if (percent > 0) {
+      try {
+        const balances = await benefitBalances(userId, { strict: true });
+        platformFee = applyBenefits({ volumeUsdc: params.amountUsdc, feePercent: percent, balances }).feeUsdc;
+      } catch (e) {
+        console.error(`[Action] executeOffRamp: benefits unreadable for ${userEmail}, funds check leaves the fee out:`, e);
+      }
+    }
+    const { checkWithdrawalFunds, fundsRefusal, refuses } = await import("@/lib/ramp/withdrawal-funds");
+    const required = params.amountUsdc + platformFee + (params.confirmedCorridorFee ?? 0);
+    const funds = await checkWithdrawalFunds({
+      email: userEmail,
+      privyUserId: session.privyUserId,
+      network: params.network,
+      amountUsdc: required,
+      consolidated: params.consolidated,
+    });
+    const detail =
+      `needs ${required} USDC on ${params.network}${params.consolidated ? ", consolidated" : ""}` +
+      `${"held" in funds ? `, holds ${funds.held}` : ""}`;
+    if (refuses(funds)) {
+      console.warn(`[Action] executeOffRamp: refused for ${userEmail} before any order: ${funds.reason} (${detail})`);
+      throw new Error(fundsRefusal(funds));
+    }
+    if (!funds.ok) console.error(`[Action] executeOffRamp: balance unreadable for ${userEmail}, letting it through (${detail})`);
+  }
 
   // ── PIN authorisation ───────────────────────────────────────────────────
   //
@@ -604,11 +679,9 @@ export async function executeOffRamp(params: {
       { reason: guard.reason },
     );
   }
-  const providersToTry = pinned ? [pinned] : eligible;
-  let lastError: unknown =
-    providersToTry.length === 0
-      ? new Error("Withdrawals to this currency aren't available right now. Please try again later.")
-      : new Error("No off-ramp provider available");
+  // Never empty here: an empty list was refused before the funds check.
+  const providersToTry = candidates;
+  let lastError: unknown = new Error("No off-ramp provider available");
 
   const skipped: string[] = [];
   // Only the provider the reviewed quote was struck with can reuse that quote.

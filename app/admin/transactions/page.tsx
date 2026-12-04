@@ -1,6 +1,7 @@
 'use client';
 
 import { getAdminTransactions } from '@/lib/supabase/admin';
+import { ADMIN_QUERY_CACHE } from '@/lib/admin/query-cache';
 import { cn } from '@/lib/utils';
 import { AdminTransaction, ADMIN_DATE_RANGE_LABELS, type AdminDateRange } from '@/types/admin';
 import { exportTransactionsPDF } from '@/lib/receipt/exportPdf';
@@ -35,6 +36,8 @@ export default function AdminTransactions() {
 
   const { data, isLoading } = useQuery({
     queryKey: ['admin-transactions', filterType, dateRange, user?.email?.address],
+    // Whole-table reads: cached, not refetched on every tab focus (database egress).
+    ...ADMIN_QUERY_CACHE,
     queryFn: async () => {
       if (!user?.email?.address) return [];
       return getAdminTransactions(

@@ -59,6 +59,12 @@ export const RATE_LIMITS = {
   /** Looking up whether an email has a wallet. The enumeration surface. */
   recipientLookup: { name: 'recipient:lookup', limit: 60, windowMs: 60 * 60 * 1000 },
 
+  /**
+   * Saving the caller's own wallet addresses. Each call can ask Privy afresh and derive smart
+   * accounts on chain. A dashboard load plus its retries is a handful; this leaves wide room.
+   */
+  addressRegister: { name: 'address:register', limit: 60, windowMs: 60 * 60 * 1000 },
+
   /** Chain reads and quotes. Generous — the UI polls some of these legitimately. */
   read: { name: 'read', limit: 120, windowMs: 5 * 60 * 1000 },
 

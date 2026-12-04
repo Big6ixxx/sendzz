@@ -194,6 +194,66 @@ export async function privySolanaWallets(
   }
 }
 
+const ethereumWalletCache = new Map<string, { addresses: string[]; at: number }>();
+
+type LinkedAccounts = Awaited<ReturnType<ReturnType<PrivyClient['users']>['_get']>>['linked_accounts'];
+
+/** The user's embedded EVM wallet addresses, primary first. */
+function embeddedEthereumAddresses(linked: LinkedAccounts): string[] {
+  return linked
+    .filter(
+      (a) =>
+        'type' in a && a.type === 'wallet' &&
+        'chain_type' in a && a.chain_type === 'ethereum' &&
+        'wallet_client_type' in a && a.wallet_client_type === 'privy',
+    )
+    .map((a) => a as { address: string; wallet_index?: number | null })
+    .sort((x, y) => byWalletIndex(x.wallet_index, y.wallet_index))
+    .map((a) => a.address);
+}
+
+/**
+ * The embedded EVM wallets of the Privy user with this email, primary first, for server jobs that
+ * have an email and no session. Empty when Privy has no such user; throws when Privy cannot be asked.
+ */
+export async function privyEthereumWalletsByEmail(email: string): Promise<string[]> {
+  try {
+    const privyUser = await privy.users().getByEmailAddress({ address: email });
+    return embeddedEthereumAddresses(privyUser.linked_accounts);
+  } catch (err) {
+    if ((err as { status?: number }).status === 404) return [];
+    throw err;
+  }
+}
+
+/**
+ * The EVM addresses of the embedded wallets Privy holds for this user: the OWNERS of their smart
+ * accounts, primary first. Like the Solana list above, this is the answer that does not come
+ * from the client. Throws when Privy cannot be reached and nothing is cached.
+ */
+export async function privyEthereumWallets(
+  privyUserId: string,
+  options?: { fresh?: boolean },
+): Promise<string[]> {
+  const hit = ethereumWalletCache.get(privyUserId);
+  if (!options?.fresh && hit && Date.now() - hit.at < EMAIL_FRESH_MS) return hit.addresses;
+
+  try {
+    const privyUser = await privy.users()._get(privyUserId);
+    const addresses = embeddedEthereumAddresses(privyUser.linked_accounts);
+    // Not cached when empty, for the same reason as Solana: a wallet made moments ago may not
+    // have reached Privy's server yet.
+    if (addresses.length) ethereumWalletCache.set(privyUserId, { addresses, at: Date.now() });
+    return addresses;
+  } catch (err) {
+    if (hit) {
+      console.warn('[Session] Privy wallet lookup failed; using cached EVM wallets.');
+      return hit.addresses;
+    }
+    throw err;
+  }
+}
+
 export async function getVerifiedIdentity(
   accessToken?: string,
 ): Promise<{ email: string; privyUserId: string; sessionId: string } | null> {
