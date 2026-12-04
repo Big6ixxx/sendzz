@@ -14,7 +14,8 @@ import {
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { usePrivy } from '@privy-io/react-auth';
-import { useEffect, useState, useMemo, useCallback } from 'react';
+import { useEffect, useState, useMemo } from 'react';
+import { useNow } from '@/hooks/useNow';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 
@@ -30,6 +31,18 @@ interface NotificationItem {
 
 type FilterCategory = 'all' | 'withdrawal' | 'transfer' | 'bridge' | 'security';
 
+async function requestNotifications(email: string): Promise<NotificationItem[] | null> {
+  try {
+    const res = await fetch(`/api/notifications?email=${encodeURIComponent(email)}`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.notifications || [];
+  } catch (err) {
+    console.error('Failed to fetch notifications:', err);
+    return null;
+  }
+}
+
 export default function DedicatedNotificationsPage() {
   const router = useRouter();
   const queryClient = useQueryClient();
@@ -41,25 +54,21 @@ export default function DedicatedNotificationsPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState<FilterCategory>('all');
 
-  const fetchNotifications = useCallback(async () => {
-    if (!userEmail) return;
-    try {
-      setLoading(true);
-      const res = await fetch(`/api/notifications?email=${encodeURIComponent(userEmail)}`);
-      if (res.ok) {
-        const data = await res.json();
-        setNotifications(data.notifications || []);
-      }
-    } catch (err) {
-      console.error('Failed to fetch notifications:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [userEmail]);
+  const now = useNow();
 
+  // `loading` starts true, so the read only has to clear it when it lands.
   useEffect(() => {
-    fetchNotifications();
-  }, [fetchNotifications]);
+    if (!userEmail) return;
+    let cancelled = false;
+    requestNotifications(userEmail).then((items) => {
+      if (cancelled) return;
+      if (items) setNotifications(items);
+      setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [userEmail]);
 
   const handleMarkAllRead = async () => {
     if (!userEmail) return;
@@ -135,7 +144,7 @@ export default function DedicatedNotificationsPage() {
   };
 
   const formatTime = (dateStr: string) => {
-    const elapsed = Date.now() - new Date(dateStr).getTime();
+    const elapsed = now - new Date(dateStr).getTime();
     const minutes = Math.floor(elapsed / 60000);
     if (minutes < 1) return 'Just now';
     if (minutes < 60) return `${minutes}m ago`;
@@ -173,9 +182,17 @@ export default function DedicatedNotificationsPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const ITEMS_PER_PAGE = 10;
 
-  useEffect(() => {
+  // A new filter starts from page 1. Done where the filter changes rather than in an effect
+  // afterwards, which rendered the stale page once first.
+  const changeTab = (tab: FilterCategory) => {
+    if (tab === activeTab) return;
+    setActiveTab(tab);
     setCurrentPage(1);
-  }, [activeTab, searchQuery]);
+  };
+  const changeSearch = (query: string) => {
+    setSearchQuery(query);
+    setCurrentPage(1);
+  };
 
   const totalItems = filteredNotifications.length;
   const totalPages = Math.ceil(totalItems / ITEMS_PER_PAGE);
@@ -219,7 +236,7 @@ export default function DedicatedNotificationsPage() {
           ].map((tab) => (
             <button
               key={tab.id}
-              onClick={() => setActiveTab(tab.id as FilterCategory)}
+              onClick={() => changeTab(tab.id as FilterCategory)}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap ${
                 activeTab === tab.id
                   ? 'bg-white/10 text-white shadow-sm border border-white/10'
@@ -238,7 +255,7 @@ export default function DedicatedNotificationsPage() {
             type="text"
             placeholder="Search notifications..."
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => changeSearch(e.target.value)}
             className="w-full pl-10 pr-4 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-white placeholder:text-white/30 focus:outline-none focus:border-accent/50 transition-colors"
           />
         </div>

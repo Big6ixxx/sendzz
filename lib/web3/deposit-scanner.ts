@@ -38,7 +38,7 @@ import { NETWORK } from '@/lib/network';
 import { solanaRpcUrl } from '@/lib/solana/rpc';
 import { transferAmountUsdc, type AlchemyTransfer } from './deposit-amount';
 import { VIEM_CHAINS } from './multichain';
-import { scanSolana } from './solana-deposit-scan';
+import { scanSolana, type KnownLookup } from './solana-deposit-scan';
 
 /** Alchemy Transfers API subdomain per chain — mainnet or testnet per lib/network. */
 const ALCHEMY_SUBDOMAIN: Record<SupportedChain, string> = NETWORK.alchemySubdomain;
@@ -87,38 +87,60 @@ export type DepositRow = {
 /** Sender on a mint — see the note on minted-vs-transferred in the module header. */
 export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
-/** Hashes we already account for, so we never double-count deposits/receives/bridge mints. */
-async function knownHashes(userId: string): Promise<Set<string>> {
-  const { data: me } = await supabaseAdmin.from('users').select('email').eq('id', userId).maybeSingle();
-  const [{ data: deps }, { data: recv }, { data: recvByEmail }, { data: bridges }] = await Promise.all([
-    supabaseAdmin.from('deposits').select('tx_hash').eq('user_id', userId).not('tx_hash', 'is', null),
-    supabaseAdmin.from('transfers').select('tx_hash').eq('recipient_id', userId).not('tx_hash', 'is', null),
-    // A transfer sent to someone before they signed up has no `recipient_id` until they claim
-    // it — only the email links it to them. Without this, their first scan after signing up
-    // records that payment as a deposit and emails them about it.
-    me?.email
-      ? supabaseAdmin.from('transfers').select('tx_hash').eq('recipient_email', me.email.toLowerCase()).not('tx_hash', 'is', null)
-      : Promise.resolve({ data: [] as { tx_hash: string | null }[] }),
-    supabaseAdmin.from('bridge_transactions').select('mint_tx_hash').eq('user_id', userId).not('mint_tx_hash', 'is', null),
-  ]);
-  // A send paid from several networks is one transfer row, but every network's transaction lands
-  // here as its own arrival; only the first is the row's `tx_hash`. The rest are on
-  // `leg_tx_hashes` (migration 066). Asked for separately so that, before the migration, the
-  // missing column costs only this extra knowledge and not the lookups above.
-  const legRows = await Promise.all([
-    supabaseAdmin.from('transfers').select('leg_tx_hashes').eq('recipient_id', userId),
-    me?.email
-      ? supabaseAdmin.from('transfers').select('leg_tx_hashes').eq('recipient_email', me.email.toLowerCase())
-      : Promise.resolve({ data: [] as { leg_tx_hashes: string[] }[], error: null }),
-  ]);
+/** Hashes per `.in()` request: keeps a deep backfill's URL well inside PostgREST's limits. */
+const KNOWN_LOOKUP_CHUNK = 100;
+
+/**
+ * Which of `candidates` we already account for, so we never double-count deposits, receives
+ * or bridge mints. Returns the known ones lowercased.
+ *
+ * Asks only about the hashes a scan actually found on chain. It used to read every hash the
+ * user had ever been part of, across four tables, at the start of every scan — seven requests
+ * and most of the scanner's Supabase egress, almost always to learn that nothing was new. A
+ * scan that finds nothing on chain (the normal case) now makes no request here at all.
+ *
+ * Each hash is asked for as the chain wrote it and lowercased, since EVM and Stellar hashes are
+ * stored lowercased but a Solana signature is stored as written (base58 is case-sensitive).
+ */
+async function knownHashes(userId: string, candidates: string[]): Promise<Set<string>> {
   const known = new Set<string>();
-  for (const { data, error } of legRows) {
-    if (error) continue;
-    for (const r of data ?? []) for (const h of r.leg_tx_hashes ?? []) known.add(h.toLowerCase());
+  const forms = [...new Set(candidates.flatMap((h) => [h, h.toLowerCase()]))];
+  if (forms.length === 0) return known;
+
+  const { data: me } = await supabaseAdmin.from('users').select('email').eq('id', userId).maybeSingle();
+  const email = me?.email?.toLowerCase();
+
+  for (let i = 0; i < forms.length; i += KNOWN_LOOKUP_CHUNK) {
+    const chunk = forms.slice(i, i + KNOWN_LOOKUP_CHUNK);
+    const [{ data: deps }, { data: recv }, { data: recvByEmail }, { data: bridges }] = await Promise.all([
+      supabaseAdmin.from('deposits').select('tx_hash').eq('user_id', userId).in('tx_hash', chunk),
+      supabaseAdmin.from('transfers').select('tx_hash').eq('recipient_id', userId).in('tx_hash', chunk),
+      // A transfer sent to someone before they signed up has no `recipient_id` until they claim
+      // it — only the email links it to them. Without this, their first scan after signing up
+      // records that payment as a deposit and emails them about it.
+      email
+        ? supabaseAdmin.from('transfers').select('tx_hash').eq('recipient_email', email).in('tx_hash', chunk)
+        : Promise.resolve({ data: [] as { tx_hash: string | null }[] }),
+      supabaseAdmin.from('bridge_transactions').select('mint_tx_hash').eq('user_id', userId).in('mint_tx_hash', chunk),
+    ]);
+    // A send paid from several networks is one transfer row, but every network's transaction
+    // lands here as its own arrival; only the first is the row's `tx_hash`. The rest are on
+    // `leg_tx_hashes` (migration 066). Asked for separately so that, before the migration, the
+    // missing column costs only this extra knowledge and not the lookups above.
+    const legRows = await Promise.all([
+      supabaseAdmin.from('transfers').select('leg_tx_hashes').eq('recipient_id', userId).overlaps('leg_tx_hashes', chunk),
+      email
+        ? supabaseAdmin.from('transfers').select('leg_tx_hashes').eq('recipient_email', email).overlaps('leg_tx_hashes', chunk)
+        : Promise.resolve({ data: [] as { leg_tx_hashes: string[] }[], error: null }),
+    ]);
+    for (const { data, error } of legRows) {
+      if (error) continue;
+      for (const r of data ?? []) for (const h of r.leg_tx_hashes ?? []) known.add(h.toLowerCase());
+    }
+    for (const r of deps ?? []) if (r.tx_hash) known.add(r.tx_hash.toLowerCase());
+    for (const r of [...(recv ?? []), ...(recvByEmail ?? [])]) if (r.tx_hash) known.add(r.tx_hash.toLowerCase());
+    for (const r of bridges ?? []) if (r.mint_tx_hash) known.add(r.mint_tx_hash.toLowerCase());
   }
-  for (const r of deps ?? []) if (r.tx_hash) known.add(r.tx_hash.toLowerCase());
-  for (const r of [...(recv ?? []), ...(recvByEmail ?? [])]) if (r.tx_hash) known.add(r.tx_hash.toLowerCase());
-  for (const r of bridges ?? []) if (r.mint_tx_hash) known.add(r.mint_tx_hash.toLowerCase());
   return known;
 }
 
@@ -151,7 +173,7 @@ async function withoutSendzzSenders(rows: DepositRow[]): Promise<DepositRow[]> {
 /**
  * Insert new deposits, letting the `deposits_user_tx_hash_uniq` index settle races.
  *
- * `knownHashes` is read at the start of a scan, so a concurrent scan (the reconcile cron and a
+ * `knownHashes` is read before the insert, so a concurrent scan (the reconcile cron and a
  * user's history load run in different invocations — the in-memory throttle can't see across
  * them) can insert the same arrival in between. Upserting on the unique index turns that into a
  * no-op for the loser instead of an error that would drop the whole batch, including the rows
@@ -392,7 +414,7 @@ async function scanSolanaRail(
   userId: string,
   ownerAddress: string,
   cursor: string | null,
-  known: Set<string>,
+  known: KnownLookup,
   recent?: number,
 ): Promise<ChainScan> {
   try {
@@ -604,7 +626,12 @@ export async function scanUsdcDeposits(params: {
   if (!fromWebhook && now - (lastScan.get(throttleKey) ?? 0) < THROTTLE_MS) return 0;
   lastScan.set(throttleKey, now);
 
-  const [cursors, known] = await Promise.all([readCursors(userId), knownHashes(userId)]);
+  const cursors = await readCursors(userId);
+  // The EVM and Stellar scans only use `known` to leave rows out, so they run against an empty
+  // set and their rows are checked below, in one lookup. Solana is handed the lookup itself,
+  // because there a known signature also saves a transaction fetch.
+  const known = new Set<string>();
+  const lookupKnown: KnownLookup = (hashes) => knownHashes(userId, hashes);
 
   const EMPTY = (chain: string): ChainScan => ({ chain, rows: [], nextCursor: null });
 
@@ -622,7 +649,7 @@ export async function scanUsdcDeposits(params: {
       : []),
     // Solana
     (rails === 'all' || rails === 'solana') && params.solanaAddress
-      ? scanSolanaRail(userId, params.solanaAddress, cursors.get('solana') ?? null, known, fromWebhook ? WEBHOOK_RECENT : undefined)
+      ? scanSolanaRail(userId, params.solanaAddress, cursors.get('solana') ?? null, lookupKnown, fromWebhook ? WEBHOOK_RECENT : undefined)
       : Promise.resolve(EMPTY('solana')),
     // Stellar
     (rails === 'all' || rails === 'stellar') && params.stellarAddress
@@ -644,6 +671,11 @@ export async function scanUsdcDeposits(params: {
     seen.add(r.tx_hash);
     return true;
   });
+  // Only now, and only for what the chain returned, ask which of these are already ours.
+  if (rows.length > 0) {
+    const alreadyKnown = await knownHashes(userId, rows.map((r) => r.tx_hash));
+    rows = rows.filter((r) => !alreadyKnown.has(r.tx_hash.toLowerCase()));
+  }
 
   if (fromWebhook) {
     rows = await withoutSendzzSenders(rows);

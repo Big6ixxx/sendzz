@@ -36,9 +36,13 @@ describe('the transfer form has two steps', () => {
 
 describe('nothing country-specific is fetched before a destination exists', () => {
   it('gates the bank list and rate on a chosen country, for withdrawals only', () => {
+    // The fetches: none at all until there is a destination.
     expect(hook).toMatch(/const awaitingDestination = type === "withdraw" && !payoutCountry;/);
-    expect(hook).toMatch(/if \(awaitingDestination\) \{\s*setInstitutions\(\[\]\);\s*setInstitutionsLoading\(false\);\s*\} else \{\s*init\(\);/);
-    expect(hook).toMatch(/if \(awaitingDestination\) \{\s*setRateLoading\(false\);/);
+    expect(hook).toMatch(/if \(!awaitingDestination\) \{\s*init\(\);/);
+    // The reset, done while rendering when the destination changes: an empty list, and neither
+    // the list nor the rate shown as loading while there is nothing to load.
+    expect(hook).toMatch(/const awaiting = type === "withdraw" && !payoutCountry;\s*if \(awaiting\) setInstitutions\(\[\]\);\s*setInstitutionsLoading\(!awaiting\);/);
+    expect(hook).toMatch(/setRate\(null\);\s*setRateLoading\(!awaiting\);/);
   });
 });
 

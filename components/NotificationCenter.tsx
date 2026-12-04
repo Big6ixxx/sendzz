@@ -65,7 +65,9 @@ export function NotificationCenter({ userEmail }: { userEmail: string }) {
       return data.notifications || [];
     },
     enabled: !!userEmail,
-    refetchInterval: 15_000,
+    // Once a minute: push notifications already announce anything urgent, and this poll ran
+    // ~240 Supabase reads an hour per open tab at 15s.
+    refetchInterval: 60_000,
   });
   // A poll already in flight was answered before this change reached the server, and landing
   // after it would mark the item unread again in both bells. It is cancelled first.

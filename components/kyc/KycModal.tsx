@@ -40,6 +40,40 @@ interface KycModalProps {
   depositCurrency?: string;
 }
 
+/** What POST /api/kyc/session decided. Returned rather than applied, see `applySession`. */
+type SessionResult =
+  | { kind: "approved" }
+  | { kind: "in_review"; reverifySessionId: string | null }
+  | { kind: "ready"; sessionUrl: string; reverifySessionId: string | null }
+  | { kind: "error"; message: string };
+
+async function requestSession(email: string, depositCurrency?: string): Promise<SessionResult> {
+  try {
+    const res = await fetch("/api/kyc/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, depositCurrency }),
+    });
+    const json = await res.json();
+
+    if (!res.ok) {
+      throw new Error(json.error || "Failed to create verification session");
+    }
+    if (json.alreadyVerified) return { kind: "approved" };
+    if (json.inReview) {
+      // Already submitted and waiting on a reviewer: nothing to open, just wait for it.
+      return { kind: "in_review", reverifySessionId: json.reverify ? json.sessionId : null };
+    }
+    return {
+      kind: "ready",
+      sessionUrl: json.sessionUrl,
+      reverifySessionId: json.reverify ? json.sessionId : null,
+    };
+  } catch (err) {
+    return { kind: "error", message: err instanceof Error ? err.message : "Unexpected error" };
+  }
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 /**
@@ -55,7 +89,11 @@ export function KycModal({ isOpen, onClose, userEmail: propEmail, depositCurrenc
   const { user } = usePrivy();
   const effectiveEmail = propEmail || user?.email?.address || "";
   
-  const [step, setStep] = useState<ModalStep>("idle");
+  const [storedStep, setStep] = useState<ModalStep>("idle");
+  // An open modal that has not started yet is already creating: the session request goes out as
+  // it opens (see the effect below), and showing "creating" from the first frame is what the old
+  // setStep("creating") at the top of that effect achieved one render later.
+  const step: ModalStep = isOpen && storedStep === "idle" ? "creating" : storedStep;
   const [sessionUrl, setSessionUrl] = useState<string | null>(null);
   // Set when an already-approved user is verifying again: their record reads approved
   // throughout, so only this new session turning approved counts as done.
@@ -117,41 +155,32 @@ export function KycModal({ isOpen, onClose, userEmail: propEmail, depositCurrenc
   }, [effectiveEmail, reverifySessionId]);
 
   // ── Start the KYC session ─────────────────────────────────────────────────
+  const applySession = useCallback((result: SessionResult) => {
+    switch (result.kind) {
+      case "approved":
+        setStep("approved");
+        return;
+      case "in_review":
+        if (result.reverifySessionId) setReverifySessionId(result.reverifySessionId);
+        startPolling(result.reverifySessionId ?? undefined);
+        return;
+      case "ready":
+        setSessionUrl(result.sessionUrl);
+        setReverifySessionId(result.reverifySessionId);
+        setStep("ready");
+        return;
+      case "error":
+        setErrorMsg(result.message);
+        setStep("error");
+    }
+  }, [startPolling]);
+
+  /** "Try again" and the like: a fresh session on demand. */
   const createSession = useCallback(async () => {
     setStep("creating");
     setErrorMsg(null);
-
-    try {
-      const res = await fetch("/api/kyc/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: effectiveEmail, depositCurrency }),
-      });
-      const json = await res.json();
-
-      if (!res.ok) {
-        throw new Error(json.error || "Failed to create verification session");
-      }
-      if (json.alreadyVerified) {
-        setStep("approved");
-        return;
-      }
-      if (json.inReview) {
-        // Already submitted and waiting on a reviewer: nothing to open, just wait for it.
-        if (json.reverify) setReverifySessionId(json.sessionId);
-        startPolling(json.reverify ? json.sessionId : undefined);
-        return;
-      }
-
-      setSessionUrl(json.sessionUrl);
-      setReverifySessionId(json.reverify ? json.sessionId : null);
-      setStep("ready");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Unexpected error";
-      setErrorMsg(msg);
-      setStep("error");
-    }
-  }, [effectiveEmail, depositCurrency, startPolling]);
+    applySession(await requestSession(effectiveEmail, depositCurrency));
+  }, [effectiveEmail, depositCurrency, applySession]);
 
   // ── Cleanup on unmount / close ────────────────────────────────────────────
   useEffect(() => {
@@ -167,11 +196,17 @@ export function KycModal({ isOpen, onClose, userEmail: propEmail, depositCurrenc
       return () => clearTimeout(t);
     }
 
-    // Auto-start session creation when modal opens
-    if (isOpen && step === "idle") {
-      createSession();
-    }
-  }, [isOpen, step, createSession]);
+    // Auto-start session creation when the modal opens. Only the latest request may land: if
+    // the email arrives after opening, the request made without it is dropped.
+    if (storedStep !== "idle") return;
+    let cancelled = false;
+    requestSession(effectiveEmail, depositCurrency).then((result) => {
+      if (!cancelled) applySession(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, storedStep, effectiveEmail, depositCurrency, applySession]);
 
   // ── Open Didit URL in new tab + start polling ─────────────────────────────
   const handleOpenDidit = () => {

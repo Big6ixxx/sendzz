@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import Link from 'next/link';
 import { use, useCallback, useEffect, useState } from 'react';
+import { useHydrated } from '@/hooks/useHydrated';
 import { toast } from 'sonner';
 import { publicOrderId } from '@/lib/ramp/public-order-id';
 
@@ -127,6 +128,20 @@ const STATUS_MAP: Record<
   },
 };
 
+type StatusRead = { order: OrderData | null; error: string };
+
+/** One status read. Returns what it found; the page decides whether it is still wanted. */
+async function requestStatus(orderId: string): Promise<StatusRead> {
+  try {
+    const data = await checkOrderById(orderId);
+    return data
+      ? { order: data as OrderData, error: '' }
+      : { order: null, error: 'Order resolution failed. Record not found.' };
+  } catch {
+    return { order: null, error: 'Network synchronization error.' };
+  }
+}
+
 export default function TxStatusPage({
   params,
 }: {
@@ -144,32 +159,30 @@ export default function TxStatusPage({
   const [order, setOrder] = useState<OrderData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [mounted, setMounted] = useState(false);
+  const mounted = useHydrated();
 
-  useEffect(() => {
-    setMounted(true);
+  // A failed read keeps the last order on screen and only reports the error.
+  const applyStatus = useCallback((read: StatusRead) => {
+    if (read.order) setOrder(read.order);
+    setError(read.error);
+    setLoading(false);
   }, []);
 
   const refreshStatus = useCallback(async () => {
     if (!orderId) return;
-    try {
-      const data = await checkOrderById(orderId);
-      if (data) {
-        setOrder(data as OrderData);
-        setError('');
-      } else {
-        setError('Order resolution failed. Record not found.');
-      }
-    } catch {
-      setError('Network synchronization error.');
-    } finally {
-      setLoading(false);
-    }
-  }, [orderId]);
+    applyStatus(await requestStatus(orderId));
+  }, [orderId, applyStatus]);
 
   useEffect(() => {
-    refreshStatus();
-  }, [refreshStatus]);
+    if (!orderId) return;
+    let cancelled = false;
+    requestStatus(orderId).then((read) => {
+      if (!cancelled) applyStatus(read);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [orderId, applyStatus]);
 
   // Polling logic
   useEffect(() => {

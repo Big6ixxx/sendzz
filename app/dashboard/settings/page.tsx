@@ -93,6 +93,62 @@ function PremiumToggle({ checked, onChange, disabled, activeColor, activeBg }: T
 
 const NON_EVM_RAILS = ["Solana", "Stellar"] as const;
 
+// ─── Reads ──────────────────────────────────────────────────────────────────────
+//
+// Each returns what it read instead of setting state, so the page's effects can apply the result
+// only while still current (and outside the effect body, which the React Compiler lint requires).
+// The refresh handlers further down reuse them and manage their own loading flags.
+
+type KycStatus = {
+  kyc: { status: string; updatedAt: string };
+  allowance: Allowance | null;
+};
+
+async function requestKycStatus(email: string): Promise<KycStatus | null> {
+  try {
+    const res = await fetch(`/api/kyc/status?email=${encodeURIComponent(email)}`);
+    return res.ok ? ((await res.json()) as KycStatus) : null;
+  } catch {
+    return null; // non-critical
+  }
+}
+
+/** Whether a PIN exists. Only ever a boolean — the hash never leaves the server. */
+async function requestPinEnabled(): Promise<boolean> {
+  try {
+    const res = await fetch("/api/2fa/pin");
+    const data = await res.json();
+    return !!data?.enabled;
+  } catch {
+    return false;
+  }
+}
+
+type SecurityPrefs = {
+  twoFaEnabled: boolean;
+  twoFaThreshold: string;
+  totpEnabled: boolean;
+  passkeyEnabled: boolean;
+};
+
+async function requestSecurityPrefs(): Promise<SecurityPrefs | null> {
+  try {
+    const res = await fetch("/api/user/preferences");
+    if (!res.ok) return null;
+    const data = await res.json();
+    const credentials = data.webauthn_credentials || [];
+    return {
+      twoFaEnabled: data.two_fa_enabled,
+      twoFaThreshold: data.two_fa_threshold.toString(),
+      totpEnabled: data.totp_enabled || false,
+      passkeyEnabled: Array.isArray(credentials) && credentials.length > 0,
+    };
+  } catch (err) {
+    console.error("Failed to load security preferences", err);
+    return null;
+  }
+}
+
 export default function SettingsPage() {
   const { user, logout } = usePrivy();
   const router = useRouter();
@@ -159,30 +215,49 @@ export default function SettingsPage() {
     setIsBankLoading(false);
   }, [userEmail]);
 
+  const applySecurityPrefs = useCallback((prefs: SecurityPrefs) => {
+    setTwoFaEnabled(prefs.twoFaEnabled);
+    setTwoFaThreshold(prefs.twoFaThreshold);
+    setTotpEnabled(prefs.totpEnabled);
+    setPasskeyEnabled(prefs.passkeyEnabled);
+  }, []);
+
   // ─── KYC State ────────────────────────────────────────────────────────────
   const [kycModalOpen, setKycModalOpen] = useState(false);
-  const [kycData, setKycData] = useState<{
-    kyc: { status: string; updatedAt: string };
-    allowance: Allowance | null;
-  } | null>(null);
+  const [kycData, setKycData] = useState<KycStatus | null>(null);
   const [isKycLoading, setIsKycLoading] = useState(true);
 
   const fetchKycStatus = useCallback(async () => {
     if (!userEmail) return;
     setIsKycLoading(true);
-    try {
-      const res = await fetch(`/api/kyc/status?email=${encodeURIComponent(userEmail)}`);
-      if (res.ok) setKycData(await res.json());
-    } catch {
-      // non-critical
-    } finally {
-      setIsKycLoading(false);
-    }
+    const status = await requestKycStatus(userEmail);
+    if (status) setKycData(status);
+    setIsKycLoading(false);
   }, [userEmail]);
 
-  useEffect(() => { fetchKycStatus(); }, [fetchKycStatus]);
-  // Whether a PIN exists. Only ever a boolean — the hash never leaves the server.
-  useEffect(() => { void fetchPinStatus(); }, []);
+  // Starts out loading, so the first read only has to clear the flag when it lands.
+  useEffect(() => {
+    if (!userEmail) return;
+    let cancelled = false;
+    requestKycStatus(userEmail).then((status) => {
+      if (cancelled) return;
+      if (status) setKycData(status);
+      setIsKycLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [userEmail]);
+
+  useEffect(() => {
+    let cancelled = false;
+    requestPinEnabled().then((enabled) => {
+      if (!cancelled) setPinEnabled(enabled);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   // ─────────────────────────────────────────────────────────────────────────
 
   // Fetch email notification preferences once the user email is known
@@ -224,24 +299,10 @@ export default function SettingsPage() {
   const fetchSecurityPrefs = useCallback(async () => {
     if (!userEmail) return;
     setIsSecurityLoading(true);
-    try {
-      const res = await fetch(
-        "/api/user/preferences",
-      );
-      if (res.ok) {
-        const data = await res.json();
-        setTwoFaEnabled(data.two_fa_enabled);
-        setTwoFaThreshold(data.two_fa_threshold.toString());
-        setTotpEnabled(data.totp_enabled || false);
-        const credentials = data.webauthn_credentials || [];
-        setPasskeyEnabled(Array.isArray(credentials) && credentials.length > 0);
-      }
-    } catch (err) {
-      console.error("Failed to load security preferences", err);
-    } finally {
-      setIsSecurityLoading(false);
-    }
-  }, [userEmail]);
+    const prefs = await requestSecurityPrefs();
+    if (prefs) applySecurityPrefs(prefs);
+    setIsSecurityLoading(false);
+  }, [userEmail, applySecurityPrefs]);
 
   const fetchContacts = useCallback(async () => {
     fetchBankContacts();
@@ -249,9 +310,33 @@ export default function SettingsPage() {
     fetchSecurityPrefs();
   }, [fetchBankContacts, fetchEmailContacts, fetchSecurityPrefs]);
 
+  // First load. All three flags start true, so each read only has to clear its own.
   useEffect(() => {
-    fetchContacts();
-  }, [fetchContacts]);
+    if (!userEmail) return;
+    let cancelled = false;
+    getUserBankContacts()
+      .catch(() => [])
+      .then((contacts) => {
+        if (cancelled) return;
+        setBankContacts(contacts);
+        setIsBankLoading(false);
+      });
+    getUserContacts()
+      .catch(() => [])
+      .then((contacts) => {
+        if (cancelled) return;
+        setEmailContacts(contacts);
+        setIsEmailLoading(false);
+      });
+    requestSecurityPrefs().then((prefs) => {
+      if (cancelled) return;
+      if (prefs) applySecurityPrefs(prefs);
+      setIsSecurityLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [userEmail, applySecurityPrefs]);
 
   const handleOpenAddBankModal = async () => {
     if (institutions.length === 0) {
@@ -390,13 +475,7 @@ export default function SettingsPage() {
   };
 
   const fetchPinStatus = async () => {
-    try {
-      const res = await fetch("/api/2fa/pin");
-      const data = await res.json();
-      setPinEnabled(!!data?.enabled);
-    } catch {
-      setPinEnabled(false);
-    }
+    setPinEnabled(await requestPinEnabled());
   };
 
 

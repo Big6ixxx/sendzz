@@ -97,8 +97,17 @@ export function useTransfer({
   const [lastRecipient, setLastRecipient] = useState("");
   const [lastCompletedTransfer, setLastCompletedTransfer] =
     useState<ReceiptData | null>(null);
-  const [recipientCheck, setRecipientCheck] =
-    useState<RecipientCheckState | null>(null);
+  // The last check, with the address it was for: a result only shows against that address, so
+  // a previous recipient's status never sits under a new one while the next check is pending.
+  const [checked, setChecked] = useState<{ email: string; check: RecipientCheckState } | null>(null);
+  const recipientEmailLower = recipientEmail.toLowerCase().trim();
+  // Nothing to check for an incomplete address, or for yourself.
+  const recipientCheckable =
+    !!recipientEmailLower &&
+    isValidEmail(recipientEmailLower) &&
+    recipientEmailLower !== senderEmail.toLowerCase();
+  const recipientCheck =
+    recipientCheckable && checked?.email === recipientEmailLower ? checked.check : null;
   const [twoFaModalOpen, setTwoFaModalOpen] = useState(false);
   const [twoFaOtpId, setTwoFaOtpId] = useState<string | null>(null);
   const [twoFaLoading, setTwoFaLoading] = useState(false);
@@ -128,12 +137,19 @@ export function useTransfer({
 
   const { data: contacts = [] } = useUserContacts(senderEmail);
 
-  useEffect(() => {
-    if (initialRecipientEmail) {
-      setRecipientEmail(initialRecipientEmail);
-      if (onClearInitialRecipient) onClearInitialRecipient();
-    }
+  // A recipient handed in from outside (a contact's "send" button) fills the field, while
+  // rendering; the parent is then told it has been taken, after commit.
+  const [seenInitialRecipient, setSeenInitialRecipient] = useState<string | undefined>(undefined);
+  if (initialRecipientEmail !== seenInitialRecipient) {
+    setSeenInitialRecipient(initialRecipientEmail);
+    if (initialRecipientEmail) setRecipientEmail(initialRecipientEmail);
+  }
 
+  useEffect(() => {
+    if (initialRecipientEmail && onClearInitialRecipient) onClearInitialRecipient();
+  }, [initialRecipientEmail, onClearInitialRecipient]);
+
+  useEffect(() => {
     // Fetch security preferences
     if (senderEmail) {
       fetch("/api/user/preferences")
@@ -151,34 +167,24 @@ export function useTransfer({
         })
         .catch(console.error);
     }
-  }, [initialRecipientEmail, onClearInitialRecipient, senderEmail]);
+  }, [senderEmail]);
 
   // Debounced recipient check — fires 500ms after the email field settles
   useEffect(() => {
-    const emailLower = recipientEmail.toLowerCase().trim();
-
-    if (!emailLower || !isValidEmail(emailLower)) {
-      setRecipientCheck(null);
-      return;
-    }
-    // Don't warn when sending to yourself
-    if (emailLower === senderEmail.toLowerCase()) {
-      setRecipientCheck(null);
-      return;
-    }
+    if (!recipientCheckable) return;
+    const emailLower = recipientEmailLower;
 
     const timer = setTimeout(async () => {
       // Check 30-second cache first
       const cached = checkCacheRef.current.get(emailLower);
       if (cached && Date.now() - cached.ts < 30_000) {
-        setRecipientCheck({ status: "done", ...cached.data });
+        setChecked({ email: emailLower, check: { status: "done", ...cached.data } });
         return;
       }
 
-      setRecipientCheck({
-        status: "loading",
-        exists: false,
-        priorTransactionCount: 0,
+      setChecked({
+        email: emailLower,
+        check: { status: "loading", exists: false, priorTransactionCount: 0 },
       });
       try {
         const res = await fetch(
@@ -187,17 +193,17 @@ export function useTransfer({
         if (res.ok) {
           const data = await res.json();
           checkCacheRef.current.set(emailLower, { data, ts: Date.now() });
-          setRecipientCheck({ status: "done", ...data });
+          setChecked({ email: emailLower, check: { status: "done", ...data } });
         } else {
-          setRecipientCheck(null);
+          setChecked(null);
         }
       } catch {
-        setRecipientCheck(null);
+        setChecked(null);
       }
     }, 500);
 
     return () => clearTimeout(timer);
-  }, [recipientEmail, senderEmail]);
+  }, [recipientCheckable, recipientEmailLower, senderEmail]);
 
   const amountUsdc = isFiat
     ? (parseFloat(amount || "0") / exchangeRate).toFixed(2)
@@ -218,7 +224,7 @@ export function useTransfer({
       );
       if (res.ok) {
         const checkData = await res.json();
-        setRecipientCheck({ status: "done", ...checkData });
+        setChecked({ email: emailLower, check: { status: "done", ...checkData } });
 
         if (checkData.priorTransactionCount === 0) {
           setWarningModalOpen(true);

@@ -21,6 +21,19 @@ const DEPOSIT_SCAN_BATCH = 20;
 const DEPOSIT_SCAN_BUDGET_MS = 200_000;
 
 /**
+ * How often the slow lane runs: everything in this job that is not racing a quote expiry.
+ *
+ * The cron fires every 2 minutes because Bitnob and Brails quotes die in minutes. Nothing else
+ * here needs that. Stale fiat deposits are measured in days, dead sessions in a month, and the
+ * deposit sweeps are a backstop under the webhooks. Running all of it ~1,000 times a day was most
+ * of this project's Supabase egress and log ingestion, since every run read the user roster and
+ * made several requests per swept address. Gated in the database (ops_alert_log) so the Coolify
+ * schedule and the GitHub backstop share one clock.
+ */
+const SLOW_LANE_EVERY_MS = 15 * 60 * 1000;
+const NOT_SWEPT = { scanned: 0, inserted: 0 };
+
+/**
  * Reliability net for (1) Bitnob on-chain payouts and (2) on-chain USDC deposit indexing.
  *
  * Payouts: the happy path is driven by the `deposit.success` webhook, which retries `finalize`
@@ -30,7 +43,8 @@ const DEPOSIT_SCAN_BUDGET_MS = 200_000;
  *
  * Deposits: the deposit scanner normally runs when a user opens the app. This cron also scans a
  * rotating batch of least-recently-scanned users so backfills still progress for people who
- * don't open the app often. Both are cheap after the first (cursor-based) scan.
+ * don't open the app often. Both are cheap after the first (cursor-based) scan. These, and the
+ * other housekeeping below, run in the slow lane: at most once every SLOW_LANE_EVERY_MS.
  *
  * A GET request, authorised with `Authorization: Bearer $CRON_SECRET`. Scheduled from Coolify
  * every 2 minutes, with .github/workflows/reconcile-transactions.yml as an outside-the-host
@@ -255,12 +269,18 @@ export async function GET(req: Request) {
     return [] as string[];
   });
 
+  // ── Slow lane: claimed at most once per SLOW_LANE_EVERY_MS ───────────────────
+  //
+  // Everything from here on except pending sends. See SLOW_LANE_EVERY_MS.
+  const { claimAlertSlot } = await import('@/lib/ops/alert-cooldown');
+  const slowLane = await claimAlertSlot('cron:reconcile-slow-lane', SLOW_LANE_EVERY_MS);
+
   // ── Fiat deposits still pending two days on ────────────────────────────────
   //
   // Otherwise moved only by a webhook or by the user opening their activity page. See
   // lib/ramp/stale-deposits: settled ones confirmed, unpaid ones failed, held ones emailed about.
   const { closeStaleDeposits } = await import('@/lib/ramp/stale-deposits');
-  const staleDeposits = await closeStaleDeposits(Date.now() + 20_000).catch((e) => {
+  const staleDeposits = !slowLane ? null : await closeStaleDeposits(Date.now() + 20_000).catch((e) => {
     console.error('[Reconcile Deposits] failed:', e instanceof Error ? e.message : e);
     return { confirmed: [] as string[], failed: [] as string[], underReview: [] as string[] };
   });
@@ -278,14 +298,14 @@ export async function GET(req: Request) {
   // A new row per sign-in, never deleted, is a table that only grows. Removes nothing that is
   // still usable — see pruneDeadSessions.
   const { pruneDeadSessions } = await import('@/lib/auth/session');
-  const sessionsPruned = await pruneDeadSessions();
+  const sessionsPruned = slowLane ? await pruneDeadSessions() : 0;
 
   // ── Users with no Solana address on their row ──────────────────────────────
   //
   // Without one their Solana deposits are never scanned or watched. Filled in from Privy, a few
   // users per run; see lib/supabase/solana-address.
   const { backfillSolanaAddresses } = await import('@/lib/supabase/solana-address');
-  const solanaBackfilled = await backfillSolanaAddresses().catch((e) => {
+  const solanaBackfilled = !slowLane ? 0 : await backfillSolanaAddresses().catch((e) => {
     console.error('[Reconcile] Solana address backfill failed:', e instanceof Error ? e.message : e);
     return 0;
   });
@@ -293,18 +313,20 @@ export async function GET(req: Request) {
   // ── Users with no EVM smart account on their row ───────────────────────────
   //
   // Same idea for EVM: a smart account Privy could not confirm at sign-up is derived here from
-  // the user's Privy wallet; see lib/supabase/smart-account-address.
+  // the user's Privy wallet; see lib/supabase/smart-account-address. Slow lane only, like Solana.
   const { backfillSmartAccounts } = await import('@/lib/supabase/smart-account-address');
-  const smartAccountsBackfilled = await backfillSmartAccounts().catch((e) => {
+  const smartAccountsBackfilled = !slowLane ? 0 : await backfillSmartAccounts().catch((e) => {
     console.error('[Reconcile] smart account backfill failed:', e instanceof Error ? e.message : e);
     return 0;
   });
 
-  // ── Stellar and Solana: swept every run until their webhook is set ─────────
-  const [stellar, solana] = await Promise.all([sweepRail('stellar'), sweepRail('solana')]);
+  // ── Stellar and Solana: swept every slow-lane run until their webhook is set ─
+  const [stellar, solana] = slowLane
+    ? await Promise.all([sweepRail('stellar'), sweepRail('solana')])
+    : [NOT_SWEPT, NOT_SWEPT];
 
   // ── Full on-chain sweep: once per user per day ─────────────────────────────
-  const deposits = await scanStaleUsers();
+  const deposits = slowLane ? await scanStaleUsers() : NOT_SWEPT;
 
   // ── Money we owe, and money with nowhere to go ─────────────────────────────
   //
@@ -313,22 +335,31 @@ export async function GET(req: Request) {
   // beneficiary means a deposit landed with no payout to belong to. Neither resolves itself,
   // and the only reason the last one was found at all is that the user complained.
   //
-  // Surfaced on every run so they show up in logs rather than waiting for a support message.
-  const { data: owed } = await supabaseAdmin
-    .from('withdrawals')
-    .select('id, provider_order_id, refund_owed_usdc, tx_hash, source_chain, created_at')
-    .not('refund_owed_usdc', 'is', null)
-    .is('refund_tx_hash', null)
-    .order('created_at', { ascending: false })
-    .limit(50);
+  // Surfaced on every slow-lane run so they show up in logs rather than waiting for a support
+  // message. Every 15 minutes is still well ahead of the user noticing.
+  const owed = !slowLane
+    ? null
+    : (
+        await supabaseAdmin
+          .from('withdrawals')
+          .select('id, provider_order_id, refund_owed_usdc, tx_hash, source_chain, created_at')
+          .not('refund_owed_usdc', 'is', null)
+          .is('refund_tx_hash', null)
+          .order('created_at', { ascending: false })
+          .limit(50)
+      ).data;
 
-  const { data: stranded } = await supabaseAdmin
-    .from('withdrawals')
-    .select('id, provider_order_id, amount_usdc, tx_hash')
-    .eq('status', 'failed')
-    .not('pending_beneficiary', 'is', null)
-    .not('tx_hash', 'is', null)
-    .limit(50);
+  const stranded = !slowLane
+    ? null
+    : (
+        await supabaseAdmin
+          .from('withdrawals')
+          .select('id, provider_order_id, amount_usdc, tx_hash')
+          .eq('status', 'failed')
+          .not('pending_beneficiary', 'is', null)
+          .not('tx_hash', 'is', null)
+          .limit(50)
+      ).data;
 
   const owedTotal = (owed ?? []).reduce((t, w) => t + Number(w.refund_owed_usdc ?? 0), 0);
   if (owed && owed.length > 0) {
@@ -345,6 +376,7 @@ export async function GET(req: Request) {
   }
 
   return NextResponse.json({
+    slowLane,
     checked: stuck?.length ?? 0,
     results,
     brails,
@@ -365,10 +397,10 @@ export async function GET(req: Request) {
 }
 
 /**
- * Addresses swept per run, per rail.
+ * Addresses swept per slow-lane run, per rail.
  *
  * This is the whole cost of the pass, and it does NOT grow with the user base: 20 Horizon
- * requests every couple of minutes whether there are 20 Stellar users or 2,000. What grows
+ * requests per slow-lane run whether there are 20 Stellar users or 2,000. What grows
  * instead is how long a full lap takes — users ÷ 20 runs — which only sets how stale the
  * BACKSTOP can be. Opening the app scans that user's own address immediately (see
  * getUserActivities), so this pass only has to cover people who are not looking.
@@ -451,50 +483,46 @@ async function sweepRail(rail: SweptRail): Promise<{ scanned: number; inserted: 
 
   const column = rail === 'stellar' ? 'stellar_address' : 'solana_address';
   const batchSize = rail === 'stellar' ? STELLAR_SWEEP_BATCH : SOLANA_SWEEP_BATCH;
-  const [{ data: rows, error }, { data: state }] = await Promise.all([
-    supabaseAdmin.from('users').select('id, stellar_address, solana_address').not(column, 'is', null),
-    supabaseAdmin.from('deposit_sync_state').select('user_id, updated_at').eq('chain', rail),
-  ]);
-
-  if (error) {
-    console.error(`[Reconcile ${rail}] user query failed:`, error.message);
-    return { scanned: 0, inserted: 0 };
-  }
-  const users = (rows ?? []).map((u) => ({ id: u.id, address: u[column] }));
-  if (users.length === 0) return { scanned: 0, inserted: 0 };
-
-  const lastSwept = new Map((state ?? []).map((r) => [r.user_id, r]));
-
-  // Never swept first, then longest ago. A user with no row at all has never been looked at, so
-  // they outrank everyone — that is also every user on the first run after this ships.
-  const due = [...users]
-    .sort((a, b) => {
-      const ta = lastSwept.get(a.id)?.updated_at;
-      const tb = lastSwept.get(b.id)?.updated_at;
-      if (!ta && !tb) return 0;
-      if (!ta) return -1;
-      if (!tb) return 1;
-      return Date.parse(ta) - Date.parse(tb);
-    })
-    .slice(0, batchSize);
-
-  const { scanUsdcDeposits } = await import('@/lib/web3/deposit-scanner');
-  let scanned = 0;
-  let inserted = 0;
 
   // Every address, not just a batch: covers ones saved before the webhook existed or whose
   // registration failed. A few requests of 100 keys each; re-adding a watched one is a no-op.
+  // The only path that still reads the whole roster, and it runs once a day.
   if (syncWatchList) {
+    const { data: rows, error } = await supabaseAdmin.from('users').select(column).not(column, 'is', null);
+    if (error) {
+      console.error(`[Reconcile ${rail}] user query failed:`, error.message);
+      await supabaseAdmin.from('ops_alert_log').delete().eq('key', `watch-sync:${rail}`);
+      return NOT_SWEPT;
+    }
     try {
       const { watchRailAddresses } = await import('@/lib/web3/alchemy-registry');
-      await watchRailAddresses(rail, users.map((u) => u.address ?? '').filter(Boolean));
+      await watchRailAddresses(
+        rail,
+        (rows ?? []).map((u) => (u as Record<string, string | null>)[column] ?? '').filter(Boolean),
+      );
     } catch (e) {
       console.error(`[Reconcile ${rail}] watch list sync failed (non-fatal):`, e instanceof Error ? e.message : e);
       // Not synced, so let the next run try instead of waiting a day.
       await supabaseAdmin.from('ops_alert_log').delete().eq('key', `watch-sync:${rail}`);
     }
-    return { scanned: 0, inserted: 0 };
+    return NOT_SWEPT;
   }
+
+  // Never swept first, then longest ago — chosen in the database (migration 067), so a run
+  // reads the 20 rows it needs rather than every user and every cursor on the rail.
+  const { data: due, error } = await supabaseAdmin.rpc('reconcile_sweep_batch', {
+    p_chain: rail,
+    p_limit: batchSize,
+  });
+  if (error) {
+    console.error(`[Reconcile ${rail}] sweep batch query failed:`, error.message);
+    return NOT_SWEPT;
+  }
+  if (!due || due.length === 0) return NOT_SWEPT;
+
+  const { scanUsdcDeposits } = await import('@/lib/web3/deposit-scanner');
+  let scanned = 0;
+  let inserted = 0;
 
   for (const u of due) {
     try {

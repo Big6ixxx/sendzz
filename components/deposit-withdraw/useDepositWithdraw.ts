@@ -62,7 +62,7 @@ import { ConnectedWallet, usePrivy } from "@privy-io/react-auth";
 import { formatFiatShort, getCurrencySymbol } from "@/lib/currency-config";
 import { FIAT_ROUTING_PAD } from "@/lib/ramp/fees";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { matchContactBank } from "./contact-bank";
 import { usePinAuthorization } from "@/components/security/PinAuthorizationProvider";
 import { describeWithdrawal } from "@/lib/signing/describe";
@@ -99,6 +99,7 @@ const REFUSAL_MEMORY_MS = 10 * 60_000;
 /** Session storage, so a reload does not bring the refused price back. Per tab, gone on close. */
 const REFUSAL_STORAGE_KEY = "sendzz:refused-providers";
 const NO_REFUSALS: RampProviderName[] = [];
+const NO_NETWORKS: string[] = [];
 
 type Refusal = { key: string; providers: RampProviderName[]; at: number };
 
@@ -149,32 +150,38 @@ export function useDepositWithdraw(
   const [payoutCountry, setPayoutCountry] = useState<string | null>(null);
   // Deposits: what the user still needs before Paycrest will take the order (see
   // getOnRampRequirement). Null while asking.
-  const [onRampRequirement, setOnRampRequirement] = useState<
-    { ok: true; name: string } | { ok: false; need: OnRampKycNeed; message: string; name?: string } | null
-  >(null);
+  //
+  // Stored with the currency it was read for and only shown for that currency, so a change of
+  // currency reads as "asking" (null) at once, without an effect clearing it first.
+  const [onRampRead, setOnRampRead] = useState<{
+    currency: string;
+    requirement: { ok: true; name: string } | { ok: false; need: OnRampKycNeed; message: string; name?: string } | null;
+  } | null>(null);
+  const onRampRequirement = onRampRead?.currency === fiatCurrency ? onRampRead.requirement : null;
   const onRampRequest = useRef(0);
   // Set when the provider holds the deposit for a compliance review (see the poll below).
   const [depositUnderReview, setDepositUnderReview] = useState(false);
   // Networks at this destination the user must verify their identity to use (see
   // getKycGatedNetworks). Empty for verified users and for corridors that need no sender.
-  const [kycGatedNetworks, setKycGatedNetworks] = useState<string[]>([]);
-  // Only the latest request may land: switching country quickly must not leave the previous
-  // country's gates on the new list.
+  //
+  // Stored with the destination they were read for, and only shown for that destination:
+  // switching country quickly must not leave the previous country's gates on the new list, and
+  // the list is empty from the moment the destination changes until its own answer lands.
+  const kycGateKey = type === "withdraw" && payoutCountry ? `${fiatCurrency}|${payoutCountry}` : null;
+  const [kycGates, setKycGates] = useState<{ key: string; networks: string[] } | null>(null);
+  const kycGatedNetworks = kycGateKey && kycGates?.key === kycGateKey ? kycGates.networks : NO_NETWORKS;
   const kycGateRequest = useRef(0);
   const refreshKycGates = useCallback(() => {
     const request = ++kycGateRequest.current;
-    if (type !== "withdraw" || !payoutCountry) {
-      setKycGatedNetworks([]);
-      return;
-    }
+    if (type !== "withdraw" || !payoutCountry) return;
+    const key = `${fiatCurrency}|${payoutCountry}`;
     getKycGatedNetworks(fiatCurrency, payoutCountry)
       .catch(() => [] as string[])
       .then((gated) => {
-        if (request === kycGateRequest.current) setKycGatedNetworks(gated);
+        if (request === kycGateRequest.current) setKycGates({ key, networks: gated });
       });
   }, [type, fiatCurrency, payoutCountry]);
   useEffect(() => {
-    setKycGatedNetworks([]);
     refreshKycGates();
   }, [refreshKycGates]);
   const [quoteUsdcAmount, setQuoteUsdcAmount] = useState<string>("");
@@ -220,23 +227,20 @@ export function useDepositWithdraw(
     refetchOnReconnect: true,
   });
 
-  useEffect(() => {
-    if (fetchedRampNetworks) setRampNetworks(fetchedRampNetworks as SupportedChain[]);
-  }, [fetchedRampNetworks]);
-
-  // Sync fiatCurrency with available currencies if current one is not supported
-  useEffect(() => {
-    // A chosen destination decides the currency. `currencies` is one provider's catalogue, and a
-    // currency only another provider pays (CDF, ETB, GNF, MAD, MWK are Brails-only) is missing
-    // from it — resetting to its first entry turned DR Congo into NGN and listed Nigerian banks.
-    if (type === "withdraw" && payoutCountry) return;
-    if (currencies && currencies.length > 0) {
-      const isSupported = currencies.some((c) => c.code === fiatCurrency);
-      if (!isSupported) {
-        setFiatCurrency(currencies[0].code);
-      }
-    }
-  }, [currencies, fiatCurrency, type, payoutCountry]);
+  // Sync fiatCurrency with available currencies if current one is not supported. Corrected
+  // while rendering, so nothing is fetched for the unsupported one first.
+  //
+  // A chosen destination decides the currency. `currencies` is one provider's catalogue, and a
+  // currency only another provider pays (CDF, ETB, GNF, MAD, MWK are Brails-only) is missing
+  // from it — resetting to its first entry turned DR Congo into NGN and listed Nigerian banks.
+  if (
+    !(type === "withdraw" && payoutCountry) &&
+    currencies &&
+    currencies.length > 0 &&
+    !currencies.some((c) => c.code === fiatCurrency)
+  ) {
+    setFiatCurrency(currencies[0].code);
+  }
 
   // Off-ramp provider pinned for this withdrawal (banks + verify + order all use it).
   const [offRampProvider, setOffRampProvider] = useState<RampProviderName | undefined>(
@@ -307,7 +311,7 @@ export function useDepositWithdraw(
   /** The payout as the recipient will see it on their statement: "₦82,400". */
   const payoutAmountText = useCallback(
     () => (quote?.payoutAmount != null ? formatFiatShort(quote.payoutAmount, fiatCurrency) : ""),
-    [quote?.payoutAmount, fiatCurrency],
+    [quote, fiatCurrency],
   );
   /**
    * The binding quote behind the amount currently typed on step 1. Distinct from `quote`, which
@@ -384,6 +388,11 @@ export function useDepositWithdraw(
   const [rampNetworks, setRampNetworks] = useState<SupportedChain[] | undefined>(
     undefined,
   );
+  // Follows the query, but keeps the last answer while a new currency's is loading (the query
+  // data is undefined then), as the effect that used to copy it did. Copied while rendering.
+  if (fetchedRampNetworks && fetchedRampNetworks !== rampNetworks) {
+    setRampNetworks(fetchedRampNetworks as SupportedChain[]);
+  }
   // When funds are split across chains, we auto-bridge them onto Base before withdrawing.
   const [mustConsolidate, setMustConsolidate] = useState(false);
   // User source override (default: smart auto). Set via the SourceSelector.
@@ -437,6 +446,40 @@ export function useDepositWithdraw(
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
   const [pinEnabled, setPinEnabled] = useState(false);
 
+  // Re-quote the amount already typed when the destination changes. An effect event, so it
+  // reads the latest amount and chain without making them reasons to re-run the effect below:
+  // that effect also reloads banks, rates, contacts and preferences, and typing an amount (which
+  // quotes on its own, see the amount handler) must not set all of that off on every keystroke.
+  // Returns the request rather than setting state, so the effect keeps its own cancellation
+  // guard on the result (see lib/ramp/institutions-race.test.ts).
+  const quoteTypedAmount = useEffectEvent(() => {
+    if (!quoteUsdcAmount) return null;
+    const val = parseFloat(quoteUsdcAmount);
+    if (isNaN(val) || val <= 0) return null;
+    return getOffRampQuote(val, fiatCurrency, withdrawChain);
+  });
+
+  // A new destination starts from nothing: no bank picked, no rate, and the bank list either
+  // loading or (while a withdrawal still waits for its destination) empty. Reset while
+  // rendering, so the previous destination's bank or rate is never shown against the new one;
+  // the effect below then only fetches.
+  const destinationKey = `${type}|${fiatCurrency}|${payoutCountry ?? ""}|${userEmail}`;
+  const [seenDestinationKey, setSeenDestinationKey] = useState<string | null>(null);
+  if (destinationKey !== seenDestinationKey) {
+    setSeenDestinationKey(destinationKey);
+    const awaiting = type === "withdraw" && !payoutCountry;
+    if (awaiting) setInstitutions([]);
+    setInstitutionsLoading(!awaiting);
+    setBankDetails({
+      accountNumber: "",
+      bankCode: "",
+      accountName: "",
+      bankName: "",
+    });
+    setRate(null);
+    setRateLoading(!awaiting);
+  }
+
   // Fetch institutions & rates when the destination changes.
   useEffect(() => {
     // Every response below belongs to ONE destination, and only the latest may land.
@@ -458,7 +501,6 @@ export function useDepositWithdraw(
     const awaitingDestination = type === "withdraw" && !payoutCountry;
 
     const init = async () => {
-      setInstitutionsLoading(true);
       try {
         let provider: RampProviderName;
         // Every provider that may take this order, not only the first: see the fees below.
@@ -514,26 +556,9 @@ export function useDepositWithdraw(
         if (!cancelled) setInstitutionsLoading(false);
       }
     };
-    if (awaitingDestination) {
-      setInstitutions([]);
-      setInstitutionsLoading(false);
-    } else {
+    // Loading flags, the empty list and the cleared bank details are set above, while rendering.
+    if (!awaitingDestination) {
       init();
-    }
-
-    // Reset bank details when currency changes
-    setBankDetails({
-      accountNumber: "",
-      bankCode: "",
-      accountName: "",
-      bankName: "",
-    });
-    setRate(null);
-
-    if (awaitingDestination) {
-      setRateLoading(false);
-    } else {
-      setRateLoading(true);
       if (type === "deposit") {
         getOnRampRate(fiatCurrency)
           .then((r) => { if (!cancelled) setRate(r); })
@@ -545,14 +570,9 @@ export function useDepositWithdraw(
           .catch(() => { if (!cancelled) setRate(null); })
           .finally(() => { if (!cancelled) setRateLoading(false); });
 
-        if (quoteUsdcAmount) {
-          const val = parseFloat(quoteUsdcAmount);
-          if (!isNaN(val) && val > 0) {
-            getOffRampQuote(val, fiatCurrency, withdrawChain)
-              .then((q) => { if (!cancelled) setQuote(q); })
-              .catch(() => {});
-          }
-        }
+        quoteTypedAmount()
+          ?.then((q) => { if (!cancelled) setQuote(q); })
+          .catch(() => {});
       }
     }
 
@@ -731,23 +751,34 @@ export function useDepositWithdraw(
       }
     }, 500);
     return () => clearTimeout(timeout);
-  }, [bankDetails.accountNumber, bankDetails.bankCode, bankDetails.accountName, recipientNameNeeded, verifyingBank, handleVerifyBank]);
+    // The whole object, since the whole object is what gets verified. A change to a field the
+    // guard ignores (bankName) only restarts the 500ms debounce; the guard still decides.
+  }, [bankDetails, recipientNameNeeded, verifyingBank, handleVerifyBank]);
 
-  const refreshOnRampRequirement = useCallback(() => {
+  /** Ask again. Only the latest answer may land. */
+  const requestOnRampRequirement = useCallback(() => {
     const request = ++onRampRequest.current;
-    setOnRampRequirement(null);
-    getOnRampRequirement(fiatCurrency)
-      .then((r) => { if (request === onRampRequest.current) setOnRampRequirement(r); })
+    const currency = fiatCurrency;
+    getOnRampRequirement(currency)
+      .then((requirement) => {
+        if (request === onRampRequest.current) setOnRampRead({ currency, requirement });
+      })
       .catch(() => {
         // Unknown is not "blocked": the server checks again when the order is made.
-        if (request === onRampRequest.current) setOnRampRequirement(null);
+        if (request === onRampRequest.current) setOnRampRead({ currency, requirement: null });
       });
   }, [fiatCurrency]);
 
+  /** For the deposit screen's "check again": back to asking (null) at once, then ask. */
+  const refreshOnRampRequirement = useCallback(() => {
+    setOnRampRead(null);
+    requestOnRampRequirement();
+  }, [requestOnRampRequirement]);
+
   useEffect(() => {
     if (type !== "deposit") return;
-    refreshOnRampRequirement();
-  }, [type, refreshOnRampRequirement]);
+    requestOnRampRequirement();
+  }, [type, requestOnRampRequirement]);
 
   // Flow Handlers
   const handleDepositInitiate = async () => {
@@ -819,27 +850,38 @@ export function useDepositWithdraw(
    * Debounced, because each call strikes a real provider quote; only fired for an amount that
    * could actually be withdrawn.
    */
+  //
+  // Three cases, settled while rendering whenever they change, so the effect below only fetches:
+  //   - not on step 1 of a withdrawal: leave the quote as it is (step 2 carries it through);
+  //   - nothing quotable typed: no quote;
+  //   - an amount to quote: loading until the debounced request answers.
+  const typedForQuote = parseFloat(amount);
+  // In USDC mode the input IS the base. In fiat mode the payout is the target the user typed,
+  // so there is nothing to estimate — `solveForFiatTarget` sizes the USDC at Get Quote time.
+  const liveQuoteMode: "off" | "clear" | "quote" =
+    type !== "withdraw" || step !== 1
+      ? "off"
+      : !Number.isFinite(typedForQuote) || typedForQuote < 1 || inputMode === "fiat"
+        ? "clear"
+        : "quote";
+  const liveQuoteKey =
+    liveQuoteMode === "quote"
+      ? JSON.stringify([amount, fiatCurrency, withdrawChain, refusedNow])
+      : liveQuoteMode;
+  const [seenLiveQuoteKey, setSeenLiveQuoteKey] = useState<string | null>(null);
+  if (liveQuoteKey !== seenLiveQuoteKey) {
+    setSeenLiveQuoteKey(liveQuoteKey);
+    setLiveQuoteLoading(liveQuoteMode === "quote");
+    if (liveQuoteMode === "clear") setLiveQuote(null);
+  }
+
   useEffect(() => {
     if (type !== "withdraw" || step !== 1) return;
 
     const typed = parseFloat(amount);
-    if (!Number.isFinite(typed) || typed <= 0) {
-      setLiveQuote(null);
-      return;
-    }
-    // In USDC mode the input IS the base. In fiat mode the payout is the target the user typed,
-    // so there is nothing to estimate — `solveForFiatTarget` sizes the USDC at Get Quote time.
-    if (inputMode === "fiat") {
-      setLiveQuote(null);
-      return;
-    }
-    if (typed < 1) {
-      setLiveQuote(null);
-      return;
-    }
+    if (!Number.isFinite(typed) || typed < 1 || inputMode === "fiat") return;
 
     let cancelled = false;
-    setLiveQuoteLoading(true);
     const id = setTimeout(() => {
       getOffRampQuote(typed, fiatCurrency, withdrawChain, { exclude: refusedNow })
         .then((q) => {
@@ -853,10 +895,11 @@ export function useDepositWithdraw(
         });
     }, 500);
 
+    // Loading is not cleared here: the next render has already set it for whatever replaced
+    // this request (see liveQuoteKey), and clearing it after would hide that one's spinner.
     return () => {
       cancelled = true;
       clearTimeout(id);
-      setLiveQuoteLoading(false);
     };
   }, [type, step, amount, inputMode, fiatCurrency, withdrawChain, refusedNow]);
 

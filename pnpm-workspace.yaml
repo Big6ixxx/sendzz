@@ -13,3 +13,20 @@ allowBuilds:
   sharp: false
   unrs-resolver: false
   utf-8-validate: false
+
+# Security floors for transitive dependencies, each within the major the parent already asks
+# for, so nothing upstream sees an API it was not built against. Added 2026-12 for advisories
+# that arrived after audit-baseline.json was recorded:
+#   ws           GHSA-37g9-w4hg-h9qr  pong memory exhaustion (via @solana/web3.js, viem, web3)
+#   hono         six moderate/low     (via porto, Privy's wallet connectors; client-only)
+#   cross-spawn  GHSA-ghv9-86vm-4v8m  (react-native CLI tooling; never runs in a web build)
+#   terser       GHSA-6jpm-p5cq-9q44  (metro, same)
+#   dompurify    two low              (via jspdf, used for receipts)
+# Drop each once its parent depends on a fixed version itself.
+overrides:
+  'ws@>=7 <7.5.14': ^7.5.14
+  'ws@>=8 <8.23.0': ^8.23.0
+  'hono@>=4 <4.13.16': ^4.13.16
+  'cross-spawn@>=7 <7.1.0': ^7.1.0
+  'terser@>=5 <5.51.3': ^5.51.3
+  'dompurify@>=3 <3.4.17': ^3.4.17

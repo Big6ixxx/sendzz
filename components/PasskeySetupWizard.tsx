@@ -136,17 +136,23 @@ export function PasskeySetupWizard({
   const [chosen, setChosen] = useState<Method | null>(null);
   const { platform, webauthn } = usePasskeySupport();
 
-  // Reopening after a cancel should start clean, not on the previous attempt's screen.
-  useEffect(() => {
-    if (!open) return;
-    if (initialMethod === "pin") {
-      setChosen("pin");
-      setStep("pin");
-    } else {
-      setStep("choose");
-      setChosen(null);
+  // Reopening after a cancel should start clean, not on the previous attempt's screen. Done
+  // while rendering, when the dialog opens (or its starting method changes while open), so the
+  // old screen is never shown for a frame first.
+  const startKey = open ? `open:${initialMethod ?? ""}` : "closed";
+  const [seenStartKey, setSeenStartKey] = useState("closed");
+  if (startKey !== seenStartKey) {
+    setSeenStartKey(startKey);
+    if (open) {
+      if (initialMethod === "pin") {
+        setChosen("pin");
+        setStep("pin");
+      } else {
+        setStep("choose");
+        setChosen(null);
+      }
     }
-  }, [open, initialMethod]);
+  }
 
   const register = async () => {
     setChosen("biometric");

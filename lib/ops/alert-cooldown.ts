@@ -41,17 +41,23 @@ export async function claimAlertSlot(key: string, cooldownMs: number): Promise<b
     if (refreshed && refreshed.length > 0) return true;
 
     // No row updated: either the key is new, or it was sent recently. Inserting tells the two
-    // apart without a read — a unique violation means a row already exists, which given the
-    // UPDATE above did not match can only mean it is still inside its cooldown.
-    const { error: insertError } = await supabaseAdmin
+    // apart without a read — a row that already exists, given the UPDATE above did not match,
+    // can only be one still inside its cooldown.
+    //
+    // ON CONFLICT DO NOTHING rather than a plain INSERT caught on its unique violation: same
+    // atomic claim, but a refused claim returns no row instead of raising an error, and Postgres
+    // logs every raised error. With this checked on every cron run, the plain INSERT filled the
+    // project's Postgres log with "duplicate key value violates unique constraint" lines.
+    const { data: claimed, error: insertError } = await supabaseAdmin
       .from('ops_alert_log')
-      .insert({ key, last_sent_at: now });
+      .upsert({ key, last_sent_at: now }, { onConflict: 'key', ignoreDuplicates: true })
+      .select('key');
 
-    if (!insertError) return true;
-    if (insertError.code === '23505') return false;
-
-    console.error('[OpsAlert] cooldown claim failed:', insertError.message);
-    return false;
+    if (insertError) {
+      console.error('[OpsAlert] cooldown claim failed:', insertError.message);
+      return false;
+    }
+    return (claimed?.length ?? 0) > 0;
   } catch (err) {
     console.error('[OpsAlert] cooldown claim threw:', (err as Error).message);
     return false;

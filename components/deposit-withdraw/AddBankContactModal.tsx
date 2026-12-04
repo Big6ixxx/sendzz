@@ -84,12 +84,20 @@ export function AddBankContactModal({
 
   const queryClient = useQueryClient();
 
-  React.useEffect(() => {
+  // A new default number replaces the field, and a name verified for the previous number does
+  // not belong to this one. The state is reset while rendering, so the old name is never shown
+  // against the new number.
+  const [seenDefaultNumber, setSeenDefaultNumber] = React.useState(defaultAccountNumber);
+  if (defaultAccountNumber !== seenDefaultNumber) {
+    setSeenDefaultNumber(defaultAccountNumber);
     setNewAccountNumber(defaultAccountNumber);
-    // A name verified for the previous number does not belong to this one.
-    lookupFor.current = '';
     setNewAccountName('');
     setIsVerifyingNew(false);
+  }
+  // Refs cannot be written while rendering. A layout effect runs in the same commit, before any
+  // pending lookup's promise can resolve, so a lookup for the old number is still dropped.
+  React.useLayoutEffect(() => {
+    lookupFor.current = '';
   }, [defaultAccountNumber]);
 
   const newBankFiltered = React.useMemo(() => {

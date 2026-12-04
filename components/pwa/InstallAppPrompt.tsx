@@ -49,10 +49,8 @@ export function InstallAppPrompt() {
     return () => clearTimeout(timer);
   }, [offerable]);
 
-  // Installing from the browser's own menu while this is open should take it away.
-  useEffect(() => {
-    if (isInstalled) setVisible(false);
-  }, [isInstalled]);
+  // Installing from the browser's own menu while this is open takes it away: `offerable` is
+  // false once installed, and the render below requires it.
 
   const dismiss = () => {
     rememberDismissal();

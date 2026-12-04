@@ -896,13 +896,17 @@ export async function alertUncreditedBrailsDeposits(stopAt = Date.now() + 20_000
           : uncreditedFinding(chain, meta.deposit_memo, onLedger);
 
       // Claimed before sending, so two runs or a failed write afterwards cannot email twice.
-      const { error: claimError } = await supabaseAdmin
+      // ON CONFLICT DO NOTHING: already claimed comes back as no row, not as a logged Postgres
+      // error on every scan (see lib/ops/alert-cooldown).
+      const { data: claimed, error: claimError } = await supabaseAdmin
         .from('ops_alert_log')
-        .insert({ key: sentKey(w.id), last_sent_at: new Date().toISOString() });
+        .upsert({ key: sentKey(w.id), last_sent_at: new Date().toISOString() }, { onConflict: 'key', ignoreDuplicates: true })
+        .select('key');
       if (claimError) {
-        if (claimError.code !== '23505') console.error(`[Reconcile Brails] ${orderId}: could not claim the alert:`, claimError.message);
+        console.error(`[Reconcile Brails] ${orderId}: could not claim the alert:`, claimError.message);
         continue;
       }
+      if (!claimed?.length) continue;
 
       const { data: user } = await supabaseAdmin.from('users').select('email').eq('id', w.user_id).maybeSingle();
       console.error(`[Reconcile Brails] ⚠ ${orderId}: ${w.amount_usdc} USDC sent (${hash}), no payout at Brails: ${finding}.`);

@@ -59,8 +59,16 @@ export function TOTPSetupWizard({
     }
   };
 
-  const handleVerify = useCallback(async () => {
-    if (!verificationCode || verificationCode.length !== 6) {
+  const handleComplete = useCallback(() => {
+    onComplete();
+    onOpenChange(false);
+    setStep("intro");
+    setQrUri("");
+    setVerificationCode("");
+  }, [onComplete, onOpenChange]);
+
+  const handleVerify = useCallback(async (code: string) => {
+    if (!code || code.length !== 6) {
       setError("Please enter a 6-digit code");
       return;
     }
@@ -71,26 +79,29 @@ export function TOTPSetupWizard({
       const res = await fetch("/api/2fa/totp/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: verificationCode }),
+        body: JSON.stringify({ token: code }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Verification failed");
 
-      setStep("success");
+      // Straight on to completion, as the success step always did one render later.
+      handleComplete();
     } catch {
       setError("Invalid code. Please try again.");
     } finally {
       setLoading(false);
     }
-  }, [verificationCode]);
+  }, [handleComplete]);
 
-  const handleComplete = useCallback(() => {
-    onComplete();
-    onOpenChange(false);
-    setStep("intro");
-    setQrUri("");
-    setVerificationCode("");
-  }, [onComplete, onOpenChange]);
+  /**
+   * Set the typed code, and submit it the moment it is complete. Done here rather than in an
+   * effect watching the code. Same rule as before: no auto-submit while one is in flight, or
+   * after a failure, where the button is the way to try again.
+   */
+  const enterCode = (code: string) => {
+    setVerificationCode(code);
+    if (code.length === 6 && !loading && !error) void handleVerify(code);
+  };
 
   useEffect(() => {
     if (step === "verify") {
@@ -100,22 +111,6 @@ export function TOTPSetupWizard({
     }
   }, [step]);
 
-  useEffect(() => {
-    if (
-      step === "verify" &&
-      verificationCode.length === 6 &&
-      !loading &&
-      !error
-    ) {
-      handleVerify();
-    }
-  }, [verificationCode, step, loading, error, handleVerify]);
-
-  useEffect(() => {
-    if (step === "success") {
-      handleComplete();
-    }
-  }, [step, handleComplete]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -297,7 +292,7 @@ export function TOTPSetupWizard({
                     const value = e.target.value.replace(/[^0-9]/g, "");
                     const newCode = verificationCode.split("");
                     newCode[index] = value;
-                    setVerificationCode(newCode.join(""));
+                    enterCode(newCode.join(""));
                     if (value && index < 5) {
                       inputRefs.current[index + 1]?.focus();
                     }
@@ -318,7 +313,7 @@ export function TOTPSetupWizard({
                       .replace(/[^0-9]/g, "")
                       .slice(0, 6);
                     if (pastedData) {
-                      setVerificationCode(pastedData);
+                      enterCode(pastedData);
                       const nextIndex = Math.min(pastedData.length, 5);
                       inputRefs.current[nextIndex]?.focus();
                     }
@@ -339,7 +334,7 @@ export function TOTPSetupWizard({
               </p>
             )}
             <Button
-              onClick={handleVerify}
+              onClick={() => handleVerify(verificationCode)}
               disabled={loading || verificationCode.length < 6}
               className="w-full"
             >

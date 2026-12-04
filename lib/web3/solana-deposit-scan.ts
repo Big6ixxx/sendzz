@@ -166,6 +166,12 @@ async function signaturesSince(
  * is the newest signature this scan finished with — never one past a transaction it failed
  * to read — and is persisted by the orchestrator only after the rows are inserted.
  */
+/**
+ * Which of these hashes are already on the ledger, as a lowercased set. Asked once per scan
+ * with only the hashes the chain returned, so a scan that finds nothing new reads nothing.
+ */
+export type KnownLookup = (hashes: string[]) => Promise<Set<string>>;
+
 export async function scanSolana(
   rpc: SolanaScanRpc,
   params: {
@@ -173,8 +179,11 @@ export async function scanSolana(
     ownerAddress: string;
     usdcMint: PublicKey;
     cursor: string | null;
-    /** Lowercased hashes already on the ledger. */
-    known: Set<string>;
+    /**
+     * Lowercased hashes already on the ledger, or a lookup asked once for this batch's
+     * signatures. The lookup is what the orchestrator passes: it reads only what it needs.
+     */
+    known: Set<string> | KnownLookup;
     /**
      * Read only this many of the NEWEST signatures, ignoring the cursor. For a webhook-triggered
      * scan: the transaction that set it off is the newest, and reading forward from a cursor
@@ -183,7 +192,7 @@ export async function scanSolana(
     recent?: number;
   },
 ): Promise<ChainScan> {
-  const { userId, ownerAddress, usdcMint, cursor, known, recent } = params;
+  const { userId, ownerAddress, usdcMint, cursor, recent } = params;
   const owner = new PublicKey(ownerAddress);
   const ata = getAssociatedTokenAddressSync(usdcMint, owner, true);
   const ataStr = ata.toBase58();
@@ -194,6 +203,12 @@ export async function scanSolana(
     : await signaturesSince(rpc, ata, cursor);
   if (chronological.length === 0) return { chain: 'solana', rows: [], nextCursor: null };
   const batch = chronological.slice(0, SOL_MAX_TX); // chunk backfill across scans
+  // One lookup for the whole batch, before any transaction is fetched: a known signature must
+  // still cost no RPC call, which is what the set was for.
+  const known =
+    typeof params.known === 'function'
+      ? await params.known(batch.filter((i) => !i.err).map((i) => i.signature))
+      : params.known;
 
   const rows: DepositRow[] = [];
   let lastProcessed = cursor;

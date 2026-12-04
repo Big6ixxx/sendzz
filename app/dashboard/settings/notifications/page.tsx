@@ -5,6 +5,7 @@ import { ArrowLeft, ArrowDownLeft, Mail, Smartphone, Wallet, Repeat, ShieldAlert
 import { useRouter } from 'next/navigation';
 import { usePrivy } from '@privy-io/react-auth';
 import { useEffect, useState } from 'react';
+import { useHydrated } from '@/hooks/useHydrated';
 import { toast } from 'sonner';
 
 export interface EmailNotifPrefs {
@@ -122,13 +123,9 @@ export default function NotificationsSettingsPage() {
   const { user } = usePrivy();
   const userEmail = user?.email?.address || '';
 
-  const [mounted, setMounted] = useState(false);
+  const mounted = useHydrated();
   const [prefs, setPrefs] = useState<EmailNotifPrefs>({ ...DEFAULT_PREFS });
   const [isSaving, setIsSaving] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   // Fetch notification prefs defensively
   useEffect(() => {

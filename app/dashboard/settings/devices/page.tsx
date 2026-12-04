@@ -110,26 +110,37 @@ function timeAgo(iso: string): string {
   return `${Math.floor(hrs / 24)}d ago`;
 }
 
+/** The signed-in devices, or an empty list (with a toast) if they could not be read. */
+async function requestSessions(): Promise<DeviceSession[]> {
+  try {
+    const res = await fetch('/api/session/devices');
+    if (!res.ok) throw new Error('failed');
+    const data = (await res.json()) as { sessions: DeviceSession[] };
+    return data.sessions;
+  } catch {
+    toast.error('Could not load your devices');
+    return [];
+  }
+}
+
 export default function DevicesSettingsPage() {
   const router = useRouter();
   const [sessions, setSessions] = useState<DeviceSession[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    try {
-      const res = await fetch('/api/session/devices');
-      if (!res.ok) throw new Error('failed');
-      const data = (await res.json()) as { sessions: DeviceSession[] };
-      setSessions(data.sessions);
-    } catch {
-      setSessions([]);
-      toast.error('Could not load your devices');
-    }
+    setSessions(await requestSessions());
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let cancelled = false;
+    requestSessions().then((list) => {
+      if (!cancelled) setSessions(list);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const revoke = async (body: { sessionRowId?: string; all?: boolean }, key: string) => {
     setBusy(key);

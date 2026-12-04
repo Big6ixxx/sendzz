@@ -56,7 +56,23 @@ export function TwoFactorModal({
   const [otpSent, setOtpSent] = useState(false);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
-  const isFirstOpen = useRef(true);
+  const [hasOpened, setHasOpened] = useState(false);
+  const [wasOpen, setWasOpen] = useState(false);
+
+  // Opening and closing, handled while rendering rather than in an effect afterwards, so the
+  // dialog never shows one frame of the previous state.
+  if (isOpen !== wasOpen) {
+    setWasOpen(isOpen);
+    if (isOpen) {
+      // Only take the method from the prop on the first open; a re-open keeps the user's choice.
+      if (!hasOpened) {
+        setCurrentMethod(method);
+        setHasOpened(true);
+      }
+    } else {
+      setCode("");
+    }
+  }
 
   const startCountdown = () => {
     if (timerRef.current) clearInterval(timerRef.current);
@@ -77,11 +93,6 @@ export function TwoFactorModal({
 
   useEffect(() => {
     if (isOpen) {
-      // Only set currentMethod from prop on first open, preserve user selection on re-open
-      if (isFirstOpen.current) {
-        setCurrentMethod(method);
-        isFirstOpen.current = false;
-      }
       const timer = setInterval(() => {
         setCountdown((prev) => {
           if (prev <= 1) {
@@ -99,7 +110,6 @@ export function TwoFactorModal({
       }, 100);
     } else {
       if (timerRef.current) clearInterval(timerRef.current);
-      setCode("");
     }
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
