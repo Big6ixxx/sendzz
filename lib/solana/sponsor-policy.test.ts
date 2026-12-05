@@ -21,12 +21,10 @@ import {
 import { buildDepositForBurnTx, SOLANA_USDC_MINT } from '@/lib/circle/solana-gateway';
 import {
   BURN_EVENT_RENT_PAYER_INDEX,
-  MIN_SUBUNITS_FOR_NEW_ACCOUNT,
   checkSponsoredBurn,
   checkSponsoredTransfer,
   claimRecipientOwner,
   decodeLegacyTransaction,
-  newAccountMinimumMet,
   sponsorAtaRent,
   usdcAccountFor,
 } from './sponsor-policy';
@@ -158,7 +156,8 @@ describe('fee-payer-funded token accounts', () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.rentPaidAccounts.map((k) => k.toBase58())).toEqual([strangerAta.toBase58(), treasuryAta.toBase58()]);
-    expect(r.totalSubunits).toBe(1_010_000n);
+    expect(r.subunitsByDestination.get(strangerAta.toBase58())).toBe(1_000_000n);
+    expect(r.subunitsByDestination.get(treasuryAta.toBase58())).toBe(10_000n);
   });
 
   it('leaves a plain Create on the caller — only the idempotent form is sponsored', () => {
@@ -225,16 +224,6 @@ describe('fee-payer-funded token accounts', () => {
 
   it('refuses a zero-amount transfer', () => {
     expect(check(tx(pay(0n))).ok).toBe(false);
-  });
-});
-
-describe('newAccountMinimumMet', () => {
-  it('has no minimum when nothing new is opened', () => {
-    expect(newAccountMinimumMet(1n, 0)).toBe(true);
-  });
-  it('requires the minimum when an account is opened', () => {
-    expect(newAccountMinimumMet(MIN_SUBUNITS_FOR_NEW_ACCOUNT - 1n, 1)).toBe(false);
-    expect(newAccountMinimumMet(MIN_SUBUNITS_FOR_NEW_ACCOUNT, 1)).toBe(true);
   });
 });
 

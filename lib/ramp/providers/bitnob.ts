@@ -138,27 +138,11 @@ function getMobileMoneyOperators(country: string, currency: RampCurrency): RampI
 }
 
 /**
- * How Bitnob funds the fiat leg: `onchain` backs the payout with the user's own deposit,
- * `offchain` debits our pooled USDC balance and lets the deposit land separately.
- *
- * `onchain` is the default. It cannot work on a shared-address chain (see
- * `hasSharedDepositAddress`): Bitnob funds an onchain payout by watching that payout's own
- * address, and there isn't one.
- *
- * This used to say `onchain` was the mode that does not cap a withdrawal at our float.
- * Production disproved it: a Base payout on `onchain` was refused 422 INSUFFICIENT_FUNDS
- * against our `usdc` account (available 63.86, required 67.41), and the same user then pushed
- * the same total through as two smaller withdrawals. What decides whether float binds is not
- * this flag — it is WHEN `initialize` runs. See `createOffRampOrder`.
- *
- * Env-overridable towards `offchain` because it decides where real money comes from — reverting
- * should take a restart, not a deploy. It cannot force `onchain` onto a shared-address chain,
- * since that combination simply does not settle.
+ * Always `onchain` (funded by the user's deposit, never our Bitnob balance), except on a
+ * shared-address chain where onchain cannot settle. Withdrawals never settle on Stellar.
  */
 export function payoutSource(network: string): "onchain" | "offchain" {
-  if (hasSharedDepositAddress(network)) return "offchain";
-
-  return process.env.BITNOB_PAYOUT_SOURCE === "offchain" ? "offchain" : "onchain";
+  return hasSharedDepositAddress(network) ? "offchain" : "onchain";
 }
 
 /**

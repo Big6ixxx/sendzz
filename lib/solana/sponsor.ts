@@ -32,13 +32,14 @@ import {
   rateLimitResponse,
 } from '@/lib/security/rate-limit';
 import { supabaseAdmin } from '@/lib/supabase/adminClient';
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from '@/lib/transaction-minimum';
 import {
   BURN_EVENT_RENT_PAYER_INDEX,
   checkSponsoredBurn,
   checkSponsoredTransfer,
   decodeLegacyTransaction,
-  newAccountMinimumMet,
   sponsorAtaRent,
+  usdcAccountFor,
   type PolicyResult,
 } from './sponsor-policy';
 import { TOKEN_MESSENGER_MINTER_V2 } from '@/lib/circle/solana-gateway';
@@ -48,6 +49,16 @@ import { preflightFeePayer } from './fee-payer';
 import { reserveRent } from './rent-quota';
 import { parseSendRecord } from './send-record';
 import { classifySolanaSendError, SOLANA_SEND_MESSAGES } from './send-errors';
+
+/** Whether any recipient other than our fee treasury is paid less than the minimum. */
+function paysUnderMinimum(byDestination: Map<string, bigint>): boolean {
+  const treasury = solanaFeeTreasury();
+  const treasuryAta = treasury ? usdcAccountFor(treasury).toBase58() : null;
+  for (const [destination, subunits] of byDestination) {
+    if (destination !== treasuryAta && belowTransactionMinimum(Number(subunits) / 1e6)) return true;
+  }
+  return false;
+}
 
 /** FEE_TREASURY_SOLANA as a key, or null when unset or malformed. */
 function solanaFeeTreasury(): PublicKey | null {
@@ -206,13 +217,10 @@ export async function handleSponsorRequest(
         return refused();
       }
 
-      const created = await missingAccounts(connection, verdict.rentPaidAccounts);
-      if (!newAccountMinimumMet(verdict.totalSubunits, created.length)) {
-        return json(
-          { error: 'Sends to a new Solana address must be at least 1 USDC.', code: 'below_new_account_minimum' },
-          400,
-        );
+      if (paysUnderMinimum(verdict.subunitsByDestination)) {
+        return json({ error: MIN_TRANSACTION_MESSAGE, code: 'below_minimum' }, 400);
       }
+      const created = await missingAccounts(connection, verdict.rentPaidAccounts);
       if (!(await rentAllowed(subject, created.length))) return rentLimited();
       if ((await preflightFeePayer(connection, feePayer, created.length)) === 'insufficient') {
         return sponsorUnfunded();
@@ -371,14 +379,11 @@ export async function handleSubmitRequest(req: Request, caller: SessionUser): Pr
       if (!row) return json({ error: 'Withdrawal not found.' }, 404);
     }
 
+    if (paysUnderMinimum(verdict.subunitsByDestination)) {
+      return json({ error: MIN_TRANSACTION_MESSAGE, code: 'below_minimum' }, 400);
+    }
     const connection = new Connection(solanaRpcUrl(), 'confirmed');
     const created = await missingAccounts(connection, verdict.rentPaidAccounts);
-    if (!newAccountMinimumMet(verdict.totalSubunits, created.length)) {
-      return json(
-        { error: 'Sends to a new Solana address must be at least 1 USDC.', code: 'below_new_account_minimum' },
-        400,
-      );
-    }
     if ((await preflightFeePayer(connection, feePayer, created.length)) === 'insufficient') {
       return sponsorUnfunded();
     }

@@ -34,6 +34,11 @@ export async function GET(req: Request) {
     }
     const senderEmail = identity.email;
 
+    const { BLOCKED_RECIPIENT_MESSAGE, isEmailBlocked } = await import('@/lib/security/blocklist');
+    if (await isEmailBlocked(email)) {
+      return NextResponse.json({ exists: false, priorTransactionCount: 0, blocked: BLOCKED_RECIPIENT_MESSAGE });
+    }
+
     const adminSupabase = createAdminClient();
 
     // 1. Check if the target email has a Sendzz account

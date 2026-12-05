@@ -10,6 +10,7 @@
  * order). Omitted for P2P sends, which are priced at the transfer rate.
  */
 
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from '@/lib/transaction-minimum';
 import { getFeeTreasury, resolvePlatformFee } from '@/lib/fees/platform-fees';
 import { getVerifiedIdentity } from '@/lib/auth/session';
 import {
@@ -108,6 +109,9 @@ export async function POST(req: Request) {
       }
       withdrawalRowId = check.rowId;
     } else {
+      if (belowTransactionMinimum(parsedAmount)) {
+        return NextResponse.json({ error: MIN_TRANSACTION_MESSAGE }, { status: 400 });
+      }
       try {
         await consumeAuthorization({
           token: authorization,

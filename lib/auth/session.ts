@@ -20,6 +20,8 @@ import { cookies, headers } from 'next/headers';
 
 import { supabaseAdmin } from '@/lib/supabase/adminClient';
 import { byWalletIndex } from '@/lib/solana/privy-address';
+import { isEmailBlocked } from '@/lib/security/blocklist';
+import { redactEmail } from '@/lib/log';
 
 const privy = new PrivyClient({
   appId: process.env.NEXT_PUBLIC_PRIVY_APP_ID || '',
@@ -254,7 +256,37 @@ export async function privyEthereumWallets(
   }
 }
 
+const blockedLoggedAt = new Map<string, number>();
+
+/** Who is signed in, or null. Blocked emails and domains get null, so every signed-in path refuses them. */
 export async function getVerifiedIdentity(
+  accessToken?: string,
+): Promise<{ email: string; privyUserId: string; sessionId: string } | null> {
+  const identity = await getIdentityIgnoringBlocklist(accessToken);
+  if (!identity) return null;
+  if (await isEmailBlocked(identity.email)) {
+    const last = blockedLoggedAt.get(identity.email) ?? 0;
+    if (Date.now() - last > 60_000) {
+      if (blockedLoggedAt.size > 500) blockedLoggedAt.clear();
+      blockedLoggedAt.set(identity.email, Date.now());
+      console.warn(`[Session] refused a blocked account: ${redactEmail(identity.email)}`);
+    }
+    return null;
+  }
+  return identity;
+}
+
+/** Whether the signed-in account is blocked, so the dashboard can say so. */
+export async function isSignedInAccountBlocked(accessToken?: string): Promise<boolean> {
+  const identity = await getIdentityIgnoringBlocklist(accessToken);
+  return !!identity && (await isEmailBlocked(identity.email));
+}
+
+/**
+ * The verified caller before the blocklist. Only for the admin console, which checks the admin
+ * list itself, so a block can never lock an admin out of lifting it.
+ */
+export async function getIdentityIgnoringBlocklist(
   accessToken?: string,
 ): Promise<{ email: string; privyUserId: string; sessionId: string } | null> {
   try {

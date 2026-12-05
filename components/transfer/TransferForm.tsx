@@ -1,3 +1,4 @@
+import { MIN_TRANSACTION_USDC, belowTransactionMinimum } from '@/lib/transaction-minimum';
 import React from 'react';
 import { SigningProgress } from "@/components/signing/SigningProgress";
 import { type SigningPlan } from "@/lib/signing/plan";
@@ -84,6 +85,8 @@ export function TransferForm({
   chainBalances,
   solanaBalance,
 }: TransferFormProps) {
+  const typedUsdc = parseFloat(amountUsdc || '0');
+  const belowMinimum = typedUsdc > 0 && belowTransactionMinimum(typedUsdc);
   const fundedSources =
     Object.values(chainBalances).filter((b) => (b ?? 0) > 0).length +
     (solanaBalance > 0 ? 1 : 0);
@@ -140,8 +143,22 @@ export function TransferForm({
           />
         </div>
 
+        {recipientCheck?.status === 'done' && recipientCheck.blocked && (
+          <div
+            className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-[11px] font-semibold leading-snug"
+            style={{
+              background: 'rgba(239,68,68,0.08)',
+              border: '1px solid rgba(239,68,68,0.2)',
+              color: '#f87171',
+            }}
+          >
+            <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+            {recipientCheck.blocked}
+          </div>
+        )}
+
         {/* Recipient warnings — shown after 500ms debounce check */}
-        {recipientCheck?.status === 'done' && recipientCheck.priorTransactionCount === 0 && (
+        {recipientCheck?.status === 'done' && !recipientCheck.blocked && recipientCheck.priorTransactionCount === 0 && (
           <div className="space-y-1.5 pt-1">
             <div
               className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-[11px] font-semibold leading-snug"
@@ -250,7 +267,7 @@ export function TransferForm({
       <div className="space-y-4 pt-4">
         <button
           type="submit"
-          disabled={loading || !smartAddress || isZeroBalance || isOverBalance}
+          disabled={loading || !smartAddress || isZeroBalance || isOverBalance || belowMinimum || !!recipientCheck?.blocked}
           className="btn-primary w-full h-16 text-lg md:text-xl gap-3 shadow-xl hover:shadow-2xl transition-all"
         >
           {loading ? (
@@ -259,6 +276,8 @@ export function TransferForm({
             'Insufficient Funds'
           ) : isOverBalance ? (
             'Exceeds Balance'
+          ) : belowMinimum ? (
+            `Minimum ${MIN_TRANSACTION_USDC} USDC`
           ) : (
             <>
               Send Funds Now

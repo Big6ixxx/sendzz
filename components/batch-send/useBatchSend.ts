@@ -1,5 +1,6 @@
 "use client";
 
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from "@/lib/transaction-minimum";
 import { batchSend, type SendResult } from "@/lib/batch-send";
 import { type ChainBalances, type SolanaSource, type StellarSource } from "@/lib/web3/routing";
 import { type FiatCurrencyCode } from "@/lib/currency-config";
@@ -72,6 +73,10 @@ export function useBatchSend(
   const handleConfirm = async (retryEmails?: string[]) => {
     if (!embeddedProvider) {
       toast.error("Wallet not connected");
+      return;
+    }
+    if (belowTransactionMinimum(amountUsd)) {
+      toast.error(MIN_TRANSACTION_MESSAGE);
       return;
     }
     if (totalAmount > maxAmount) {

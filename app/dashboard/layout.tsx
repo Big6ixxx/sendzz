@@ -13,6 +13,9 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter, usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { myAccountBlocked } from "@/lib/actions/account-status";
+import { TELEGRAM_URL } from "@/lib/social";
 
 import { motion } from "framer-motion";
 
@@ -45,7 +48,7 @@ export default function DashboardLayout({
 }: {
   children: React.ReactNode;
 }) {
-  const { ready, authenticated, logout, user } = usePrivy();
+  const { ready, authenticated, logout, user, getAccessToken } = usePrivy();
   const pathname = usePathname();
   const router = useRouter();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -59,11 +62,24 @@ export default function DashboardLayout({
     return () => clearTimeout(t);
   }, [ready]);
 
+  const blockedQuery = useQuery({
+    queryKey: ["account-blocked", user?.id],
+    queryFn: async () => myAccountBlocked((await getAccessToken()) ?? undefined),
+    enabled: ready && authenticated,
+    // Rechecked so a block or unblock made mid-session shows up. Cheap: the list is cached
+    // in memory on the server.
+    staleTime: 60_000,
+    refetchInterval: 2 * 60_000,
+  });
+  const blocked = blockedQuery.data;
+  // Nothing account-specific starts until the block check has answered (or failed open).
+  const accessChecked = blocked === false || blockedQuery.isError;
+
   // Asked for once, here, rather than per screen: the PIN gates every outgoing path, so the
   // dashboard as a whole is what requires one. `hasPin` stays null until the answer is known,
   // and the gate only opens on a definite "no" — a failed check must not throw a blocking,
   // undismissable dialog at somebody who already has a PIN.
-  const { hasPin, setHasPin } = usePinStatus(ready && authenticated);
+  const { hasPin, setHasPin } = usePinStatus(ready && authenticated && accessChecked);
 
   // Users who signed in before Solana wallets were created at login never got one, which left
   // any Solana USDC they hold with no signer. Created here, once, for every dashboard screen.
@@ -86,7 +102,7 @@ export default function DashboardLayout({
     document.title = `${section} | Sendzz`;
   }, [pathname]);
 
-  if (!ready) {
+  if (!ready || (authenticated && blockedQuery.isLoading)) {
     return (
       <div className="min-h-screen w-screen flex flex-col items-center justify-center relative overflow-hidden" style={{ background: "#07070a" }}>
         {/* Ambient background blobs */}
@@ -173,6 +189,35 @@ export default function DashboardLayout({
 
   if (!authenticated) {
     return null;
+  }
+
+  if (blocked) {
+    return (
+      <div className="min-h-screen w-screen flex flex-col items-center justify-center gap-6 px-6 text-center" style={{ background: "#07070a" }}>
+        <Image src="/logo.svg" alt="Sendzz" width={40} height={40} />
+        <h2 className="font-display text-2xl font-bold text-white">This account is suspended</h2>
+        <p className="text-sm text-white/60 max-w-sm">
+          You can&apos;t use Sendzz with this account. If you think this is a mistake, message our
+          support team on Telegram and we&apos;ll look into it.
+        </p>
+        <div className="flex flex-wrap justify-center gap-3">
+          <a
+            href={TELEGRAM_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-5 py-2.5 rounded-xl text-sm font-semibold bg-accent text-black"
+          >
+            Contact support
+          </a>
+          <button
+            onClick={() => void logout().finally(() => router.push("/"))}
+            className="px-5 py-2.5 rounded-xl text-sm font-semibold border border-white/15 text-white/80"
+          >
+            Sign out
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return (

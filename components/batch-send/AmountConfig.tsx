@@ -6,6 +6,7 @@ import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
 import { AlertCircle, ChevronLeft } from 'lucide-react';
 import { useBatchSend } from './useBatchSend';
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from '@/lib/transaction-minimum';
 
 interface AmountConfigProps {
   hook: ReturnType<typeof useBatchSend>;
@@ -14,6 +15,7 @@ interface AmountConfigProps {
 
 export function AmountConfig({ hook, maxAmount }: AmountConfigProps) {
   const isOverBalance = hook.totalAmount > maxAmount;
+  const belowMinimum = hook.amountUsd > 0 && belowTransactionMinimum(hook.amountUsd);
 
   return (
     <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -87,6 +89,13 @@ export function AmountConfig({ hook, maxAmount }: AmountConfigProps) {
           <span>{hook.validRecipients.length} People</span>
         </div>
 
+        {belowMinimum && (
+          <div className="flex gap-2 items-center text-[10px] font-black uppercase text-red-600">
+            <AlertCircle className="w-3 h-3" />
+            {MIN_TRANSACTION_MESSAGE}
+          </div>
+        )}
+
         {isOverBalance && (
           <div className="flex gap-2 items-center text-[10px] font-black uppercase text-red-600">
             <AlertCircle className="w-3 h-3" />
@@ -117,7 +126,7 @@ export function AmountConfig({ hook, maxAmount }: AmountConfigProps) {
         </button>
         <button
           onClick={() => hook.setStep('preview')}
-          disabled={!hook.amount || hook.amountUsd <= 0 || isOverBalance}
+          disabled={!hook.amount || hook.amountUsd <= 0 || belowMinimum || isOverBalance}
           className="btn-primary flex-1 disabled:opacity-50"
         >
           Review List

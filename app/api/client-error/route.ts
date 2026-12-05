@@ -1,6 +1,10 @@
 import { requireUser } from '@/lib/auth/session';
 import { redactEmail } from '@/lib/log';
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
+import { GAS_POLICY_LIMIT } from '@/lib/errors/appErrors';
+
+/** One gas-policy email per hour at most, however many users hit the limit. */
+const GAS_POLICY_ALERT_EVERY_MS = 60 * 60 * 1000;
 
 /**
  * POST /api/client-error
@@ -32,5 +36,27 @@ export async function POST(req: Request) {
       (shown && shown !== message ? ` (user saw: "${shown}")` : '') +
       (at ? ` [at ${at}]` : ''),
   );
+
+  // Sponsored sends fail in the browser, so this report is the only way the server learns of it.
+  // Matched on the full report: the sponsor's phrase can follow a long request body.
+  const policyLimit = typeof body.message === 'string' ? body.message.slice(0, 8000).match(GAS_POLICY_LIMIT)?.[0] : undefined;
+  if (policyLimit) {
+    console.error(`[GasPolicy] LIMIT REACHED (reported by ${redactEmail(email)}): ${message}`);
+    after(async () => {
+      try {
+        const { claimAlertSlot } = await import('@/lib/ops/alert-cooldown');
+        if (!(await claimAlertSlot('gas-policy-limit', GAS_POLICY_ALERT_EVERY_MS))) return;
+        const { sendGasPolicyLimitAlert } = await import('@/lib/email/admin-alerts');
+        // Only the matched phrase goes in the email, never other text the client sent.
+        if (!(await sendGasPolicyLimitAlert({ detail: policyLimit }))) {
+          // Not sent, so the next report may try again.
+          const { supabaseAdmin } = await import('@/lib/supabase/adminClient');
+          await supabaseAdmin.from('ops_alert_log').delete().eq('key', 'gas-policy-limit');
+        }
+      } catch (err) {
+        console.error('[GasPolicy] alert failed:', err);
+      }
+    });
+  }
   return new NextResponse(null, { status: 204 });
 }

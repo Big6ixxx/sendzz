@@ -1,5 +1,6 @@
 "use server";
 
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from "@/lib/transaction-minimum";
 import { markSessionTransacted, requireUserId } from "@/lib/auth/session";
 import { toUserSafeMessage } from "@/lib/errors/sanitize";
 import { isOffRampPaused, payoutRailOf, pickBank, Ramp } from "@/lib/ramp";
@@ -569,6 +570,7 @@ export async function executeOffRamp(params: {
   if (!(params.amountUsdc > 0) || !Number.isFinite(params.amountUsdc)) {
     throw new Error("Enter an amount to withdraw.");
   }
+  if (belowTransactionMinimum(params.amountUsdc)) throw new Error(MIN_TRANSACTION_MESSAGE);
 
   // Constrain to providers that can settle on the chosen network.
   const eligible = await Ramp.offRampProviderOrder(params.fiatCurrency, params.network);

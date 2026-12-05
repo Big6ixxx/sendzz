@@ -6,6 +6,7 @@ import { usePrivy } from '@privy-io/react-auth';
 import { motion } from 'framer-motion';
 import {
   ArrowLeftRight,
+  Ban,
   ChevronLeft,
   ChevronRight,
   LayoutDashboard,
@@ -29,6 +30,7 @@ const navItems = [
   { name: 'Transactions', href: '/admin/transactions', icon: ArrowLeftRight },
   { name: 'Users', href: '/admin/users', icon: Users },
   { name: 'Refunds Owed', href: '/admin/refunds', icon: Undo2 },
+  { name: 'Blocklist', href: '/admin/blocklist', icon: Ban },
   { name: 'Merchants', href: '/admin/merchants', icon: Store },
   { name: 'System Logs', href: '/admin/logs', icon: ShieldAlert },
 ];

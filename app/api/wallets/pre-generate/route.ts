@@ -1,6 +1,7 @@
 import { writeUserAddresses } from '@/lib/supabase/user-records';
 import { getVerifiedIdentity } from '@/lib/auth/session';
 import { redactEmail } from '@/lib/log';
+import { BLOCKED_RECIPIENT_MESSAGE, isEmailBlocked } from '@/lib/security/blocklist';
 import { computeCircleSmartAddress } from '@/lib/web3/circle-client';
 import { LinkedAccountEmbeddedWallet, PrivyClient } from '@privy-io/node';
 import { NextResponse } from 'next/server';
@@ -36,6 +37,10 @@ export async function POST(req: Request) {
     const identity = await getVerifiedIdentity();
     if (!identity) {
       return NextResponse.json({ error: 'Please sign in again.' }, { status: 401 });
+    }
+
+    if (await isEmailBlocked(String(email))) {
+      return NextResponse.json({ error: BLOCKED_RECIPIENT_MESSAGE, code: 'recipient_blocked' }, { status: 403 });
     }
 
     // Every call creates a Privy user and derives an address. A signed-in account should not be

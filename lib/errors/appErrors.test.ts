@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('./report', () => ({ reportClientError: () => undefined }));
 vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
-import { friendlyErrorMessage, classifyAppError } from './appErrors';
+import { friendlyErrorMessage, classifyAppError, isGasPolicyLimit } from './appErrors';
 
 const category = (raw: string) => classifyAppError(new Error(raw)).category;
 
@@ -54,5 +54,31 @@ describe('Solana error categories', () => {
 
   it('never shows the raw simulation text', () => {
     expect(friendlyErrorMessage(new Error('custom program error: 0x1'))).not.toMatch(/0x1/);
+  });
+});
+
+describe('gas sponsor policy limits', () => {
+  const raw =
+    'JSON is not a valid request object. Details: Exceeded max daily transaction of the policy. Version: viem@2.47.10';
+
+  it('recognises the sponsor refusing on a policy cap', () => {
+    expect(isGasPolicyLimit(raw)).toBe(true);
+    expect(isGasPolicyLimit('Exceeded max daily spend of the policy')).toBe(true);
+    expect(isGasPolicyLimit('insufficient funds for gas')).toBe(false);
+    expect(isGasPolicyLimit('violation of the policy')).toBe(false);
+    expect(isGasPolicyLimit('Exceeded max transaction amount of the policy')).toBe(true);
+    expect(isGasPolicyLimit('Exceeded max daily transaction count of the policy')).toBe(true);
+  });
+
+  it('tells the user nothing was sent, without library or provider detail', () => {
+    const shown = friendlyErrorMessage(new Error(raw));
+    expect(shown).toMatch(/Nothing was sent/);
+    expect(shown).not.toMatch(/viem|json|policy|circle|fee|—/i);
+    expect(classifyAppError(new Error(raw)).category).toBe('service_unavailable');
+  });
+
+  it('never shows a library error footer verbatim', () => {
+    const shown = friendlyErrorMessage(new Error('Something odd. Details: boom. Version: viem@2.47.10'));
+    expect(shown).not.toMatch(/viem|Version:/);
   });
 });

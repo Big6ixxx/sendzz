@@ -1,3 +1,4 @@
+import { MIN_TRANSACTION_MESSAGE } from '@/lib/transaction-minimum';
 import { GENERIC_ERROR_MESSAGE, toUserSafeMessage } from './sanitize';
 import { reportClientError } from './report';
 import { classifySolanaSendError } from '@/lib/solana/send-errors';
@@ -46,6 +47,13 @@ export interface AppError {
   isAlreadyProcessed: boolean;
 }
 
+export const GAS_POLICY_LIMIT = /exceeded max [\w ]{1,40}? of the policy/i;
+
+/** The gas sponsor refused because a policy limit was reached ("Exceeded max daily transaction of the policy"). */
+export function isGasPolicyLimit(message: string): boolean {
+  return GAS_POLICY_LIMIT.test(message);
+}
+
 function raw(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
@@ -67,6 +75,7 @@ function looksTechnical(message: string): boolean {
   if (/\b[1-9A-HJ-NP-Za-km-z]{32,}\b/.test(message)) return true;
   if (/\b(topics|xdr|scval|calldata|abi|rpc|panic|at\s+\w+\.\w+)\b/i.test(message)) return true;
   if (/^(Error|TypeError|RangeError|SyntaxError):/.test(message)) return true;
+  if (/\b(details|version):\s|\bviem@|json is not a valid request object/i.test(message)) return true;
   return false;
 }
 
@@ -130,8 +139,8 @@ function classify(err: unknown): AppError {
   if (msg.includes('ata_rent_limited')) {
     return { message: "You've reached this month's limit for sending to new Solana addresses. Ask the recipient to set up their USDC account first, or send on another network.", category: 'ata_rent_limited', isSilent: false, isAlreadyProcessed: false };
   }
-  if (msg.includes('below_new_account_minimum')) {
-    return { message: 'Sends to a new Solana address must be at least 1 USDC.', category: 'validation', isSilent: false, isAlreadyProcessed: false };
+  if (msg.includes('below_minimum')) {
+    return { message: MIN_TRANSACTION_MESSAGE, category: 'validation', isSilent: false, isAlreadyProcessed: false };
   }
   {
     const solana = classifySolanaSendError(rawMsg);
@@ -147,6 +156,10 @@ function classify(err: unknown): AppError {
     if (solana?.code === 'insufficient_usdc') {
       return { message: solana.message, category: 'insufficient_funds', isSilent: false, isAlreadyProcessed: false };
     }
+  }
+  // Admins are alerted when this is reported (app/api/client-error).
+  if (isGasPolicyLimit(msg)) {
+    return { message: 'Transfers are temporarily unavailable. Nothing was sent. Please try again later.', category: 'service_unavailable', isSilent: false, isAlreadyProcessed: false };
   }
   if (msg.includes('gas sponsor error') || msg.includes('gas station error')) {
     return { message: "We couldn't cover the network fee for this transfer right now. Nothing was sent — please try again shortly.", category: 'service_unavailable', isSilent: false, isAlreadyProcessed: false };

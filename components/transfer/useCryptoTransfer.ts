@@ -1,3 +1,4 @@
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from "@/lib/transaction-minimum";
 import { usePlatformFeePercent } from '@/lib/hooks/usePlatformFeePercent';
 import { useState, useEffect, useMemo } from "react";
 import { usePinAuthorization } from "@/components/security/PinAuthorizationProvider";
@@ -193,6 +194,12 @@ export function useCryptoTransfer({
 
   const executeTransferFlow = async () => {
     const valUsdc = parseFloat(amount);
+    if (belowTransactionMinimum(valUsdc)) {
+      toast.error(MIN_TRANSACTION_MESSAGE);
+      setLoading(false);
+      setStatus("");
+      return;
+    }
     if (valUsdc >= twoFaThreshold) {
       if (!twoFaEnabled) {
         toast.error(

@@ -719,3 +719,64 @@ export async function sendDepositReviewAlert(alert: DepositReviewAlert): Promise
     return false;
   }
 }
+
+export interface GasPolicyLimitAlert {
+  detail: string;
+}
+
+/** Circle Gas Station refused a transaction because a policy limit was reached. Never throws; false if not sent. */
+export async function sendGasPolicyLimitAlert(alert: GasPolicyLimitAlert): Promise<boolean> {
+  try {
+    const to = parseAdminRecipients(process.env.ADMIN_EMAILS);
+    if (to.length === 0) {
+      console.error(
+        "[AdminAlert] Gas sponsor policy limit reached but NO admin recipients configured; set ADMIN_EMAILS. " +
+          `Detail: ${alert.detail}`,
+      );
+      return false;
+    }
+
+    const html = baseTemplate(`
+    <div>
+      <h1 style="font-size: 26px; font-weight: 900; color: #B42318; margin: 0 0 12px 0;">Gas sponsorship limit reached</h1>
+      <p style="font-size: 14px; line-height: 1.7; color: #3f3f3f; margin: 0 0 12px 0;">Circle Gas Station refused to
+        pay gas because a limit in its policy was reached. Sponsored EVM transactions (sends, email
+        transfers, bridges, withdrawals) may fail until the limit resets, usually at 00:00 UTC.</p>
+      <p style="font-size: 14px; line-height: 1.7; color: #3f3f3f; margin: 0 0 12px 0;">Open the Circle Developer
+        Console, go to Gas Station, then Policies, and raise the limit that was hit.</p>
+      <p style="font-size: 13px; color: #3f3f3f; margin: 0;">Sponsor said: <span style="font-family: 'Courier New', Courier, monospace;">${esc(alert.detail)}</span></p>
+      <p style="font-size: 12px; color: #6b6b6b; margin: 12px 0 0 0;">Reported by a user's browser, so confirm in the Circle Console before changing anything.</p>
+    </div>
+  `);
+
+    const text = [
+      `GAS SPONSORSHIP LIMIT REACHED`,
+      ``,
+      `Circle Gas Station refused to pay gas because a limit in its policy was reached.`,
+      `Sponsored EVM transactions (sends, email transfers, bridges, withdrawals) may fail until`,
+      `the limit resets, usually at 00:00 UTC.`,
+      ``,
+      `Circle Developer Console > Gas Station > Policies: raise the limit that was hit.`,
+      ``,
+      `Sponsor said: ${alert.detail}`,
+      ``,
+      `Reported by a user's browser, so confirm in the Circle Console before changing anything.`,
+    ].join("\n");
+
+    const res = await sendEmail({
+      to,
+      subject: "[Action required] Gas sponsorship limit reached, sends are failing",
+      html,
+      text,
+    });
+    if (!res.success) {
+      console.error(`[AdminAlert] gas-policy email failed: ${res.error}`);
+      return false;
+    }
+    console.log(`[AdminAlert] gas-policy alert sent to ${to.length} admin(s)`);
+    return true;
+  } catch (err) {
+    console.error("[AdminAlert] gas-policy alert threw:", err);
+    return false;
+  }
+}

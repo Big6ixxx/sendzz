@@ -1,3 +1,4 @@
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from "@/lib/transaction-minimum";
 import { useState, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { usePinAuthorization } from "@/components/security/PinAuthorizationProvider";
@@ -49,6 +50,8 @@ export interface RecipientCheckState {
   status: "idle" | "loading" | "done";
   exists: boolean;
   priorTransactionCount: number;
+  /** Set when the recipient is blocked: the message to show. */
+  blocked?: string;
 }
 
 interface UseTransferProps {
@@ -226,6 +229,12 @@ export function useTransfer({
         const checkData = await res.json();
         setChecked({ email: emailLower, check: { status: "done", ...checkData } });
 
+        if (checkData.blocked) {
+          toast.error(checkData.blocked);
+          setLoading(false);
+          setStatus("");
+          return;
+        }
         if (checkData.priorTransactionCount === 0) {
           setWarningModalOpen(true);
           setLoading(false);
@@ -254,6 +263,12 @@ export function useTransfer({
 
   const executeTransferFlow = async () => {
     const valUsdc = parseFloat(amountUsdc);
+    if (belowTransactionMinimum(valUsdc)) {
+      toast.error(MIN_TRANSACTION_MESSAGE);
+      setLoading(false);
+      setStatus("");
+      return;
+    }
     if (valUsdc >= twoFaThreshold) {
       if (!twoFaEnabled) {
         toast.error(
@@ -422,7 +437,9 @@ export function useTransfer({
 
     try {
       const { lookupRecipientAddress } = await import("@/lib/supabase/users");
-      let recipientAddress = await lookupRecipientAddress(recipientEmail);
+      const lookup = await lookupRecipientAddress(recipientEmail);
+      if (lookup && typeof lookup === "object") throw new Error(lookup.blocked);
+      let recipientAddress = lookup;
 
       if (!recipientAddress) {
         pendingClaim = true;

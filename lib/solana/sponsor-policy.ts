@@ -121,21 +121,13 @@ function checkSigners(tx: Transaction, expected: PublicKey[]): PolicyResult {
  */
 export const MAX_RENT_PAID_ACCOUNTS = 2;
 
-/**
- * Smallest send, in USDC subunits, for which we will pay to open a token account.
- *
- * Opening one costs ~0.002 SOL of rent — tens of cents. Paying that to deliver a few cents is a
- * bad trade, and a cheap way to farm the rent.
- */
-export const MIN_SUBUNITS_FOR_NEW_ACCOUNT = 1_000_000n; // 1 USDC
-
 export type TransferPolicyResult =
   | {
       ok: true;
       /** Token accounts the fee payer is rent payer for (CreateIdempotent — may already exist). */
       rentPaidAccounts: PublicKey[];
-      /** USDC moved by the transaction, fee included, in subunits. */
-      totalSubunits: bigint;
+      /** USDC paid into each destination token account, in subunits. */
+      subunitsByDestination: Map<string, bigint>;
     }
   | { ok: false; reason: string };
 
@@ -202,10 +194,9 @@ export function checkSponsoredTransfer(
   if (ixs.length === 0 || ixs.length > MAX_INSTRUCTIONS) return deny('bad instruction count');
 
   const sourceAta = getAssociatedTokenAddressSync(mint, owner);
-  const destinations = new Set<string>();
+  const destinations = new Map<string, bigint>();
   const rentPaid: PublicKey[] = [];
   let transfers = 0;
-  let total = 0n;
 
   for (const ix of ixs) {
     if (ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID) && ix.keys[0]?.pubkey.equals(feePayer)) {
@@ -236,8 +227,8 @@ export function checkSponsoredTransfer(
       if (!authority.pubkey.equals(owner)) return deny('authority is not the caller');
       const amount = Buffer.from(ix.data).readBigUInt64LE(1);
       if (amount === 0n) return deny('zero-amount transfer');
-      destinations.add(dest.pubkey.toBase58());
-      total += amount;
+      const key = dest.pubkey.toBase58();
+      destinations.set(key, (destinations.get(key) ?? 0n) + amount);
       transfers++;
       continue;
     }
@@ -270,7 +261,7 @@ export function checkSponsoredTransfer(
   const probe = cloneWithFeePayer(tx, feePayer);
   const signers = checkSigners(probe, [feePayer, owner]);
   if (!signers.ok) return signers;
-  return { ok: true, rentPaidAccounts: rentPaid, totalSubunits: total };
+  return { ok: true, rentPaidAccounts: rentPaid, subunitsByDestination: destinations };
 }
 
 /**
@@ -290,13 +281,6 @@ export function sponsorAtaRent(tx: Transaction, owner: PublicKey, feePayer: Publ
     }
   }
   tx.feePayer = feePayer;
-}
-
-/**
- * Whether a send that opens `newAccounts` token accounts moves enough to be worth their rent.
- */
-export function newAccountMinimumMet(totalSubunits: bigint, newAccounts: number): boolean {
-  return newAccounts === 0 || totalSubunits >= MIN_SUBUNITS_FOR_NEW_ACCOUNT;
 }
 
 /** `deposit_for_burn` account slots — see `buildDepositForBurnTx` in lib/circle/solana-gateway. */

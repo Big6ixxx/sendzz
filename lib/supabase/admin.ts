@@ -701,3 +701,151 @@ export async function markRefundPaid(
   );
   return { ok: true };
 }
+
+// ── Blocklist ────────────────────────────────────────────────────────────────
+
+export interface AdminBlockEntry {
+  id: string;
+  kind: 'email' | 'domain';
+  value: string;
+  reason: string | null;
+  blockedBy: string;
+  createdAt: string;
+  unblockedAt: string | null;
+  unblockedBy: string | null;
+  accounts: number | null;
+}
+
+/** The latest block for each email or domain, active first, with how many accounts each covers. */
+export async function getBlocklist(accessToken?: string): Promise<AdminBlockEntry[]> {
+  await requireAdmin(accessToken);
+  // Active blocks are read in full, so none can fall off the page; lifted ones only recently.
+  const [active, lifted] = await Promise.all([
+    readAll((after) => afterId(supabaseAdmin.from('blocklist').select('*').is('unblocked_at', null), after)),
+    supabaseAdmin
+      .from('blocklist')
+      .select('*')
+      .not('unblocked_at', 'is', null)
+      .order('unblocked_at', { ascending: false })
+      .limit(100),
+  ]);
+  const error = active.error ?? lifted.error;
+  if (error) throw new Error(`Could not load the blocklist: ${error.message}`);
+
+  // Latest row per value only; older rows stay in the table as the record.
+  const seen = new Set<string>();
+  const newestFirst = [...active.data].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const rows = [...newestFirst, ...(lifted.data ?? [])].filter((r) => {
+    const key = `${r.kind}|${r.value}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const { entryCovers } = await import('@/lib/security/blocklist');
+  const like = (v: string) => v.replace(/[\\%_]/g, (c) => `\\${c}`);
+  // Counted for active blocks only, with the same matching the block uses: candidates by
+  // pattern, then checked exactly.
+  const counts = await Promise.all(
+    rows.map(async (r) => {
+      if (r.unblocked_at) return null;
+      if (r.kind === 'domain') {
+        const v = like(r.value);
+        const { count } = await supabaseAdmin
+          .from('users')
+          .select('id', { count: 'exact', head: true })
+          .or(`email.ilike.%@${v},email.ilike.%.${v}`);
+        return count ?? 0;
+      }
+      const [local, domain] = r.value.split('@') as [string, string];
+      const gmail = domain === 'gmail.com' || domain === 'googlemail.com';
+      let base = local.replace(/\+.*$/, '');
+      if (gmail) base = base.replace(/\./g, '');
+      // Gmail ignores dots, so allow anything between the letters; anything may follow for +tags.
+      const pattern = (gmail ? [...base].map(like).join('%') : like(base)) + '%';
+      const domains = gmail ? ['gmail.com', 'googlemail.com'] : [domain];
+      const { data } = await supabaseAdmin
+        .from('users')
+        .select('email')
+        .or(domains.map((d) => `email.ilike.${pattern}@${like(d)}`).join(','))
+        .limit(1000);
+      return (data ?? []).filter((u) => entryCovers(r, String(u.email).toLowerCase())).length;
+    }),
+  );
+  return rows
+    .map((r, i) => ({
+      id: r.id,
+      kind: r.kind,
+      value: r.value,
+      reason: r.reason,
+      blockedBy: r.blocked_by,
+      createdAt: r.created_at,
+      unblockedAt: r.unblocked_at,
+      unblockedBy: r.unblocked_by,
+      accounts: counts[i]!,
+    }));
+}
+
+/** Null when the admin table cannot be read, so a block is never checked against half a list. */
+async function adminEmails(): Promise<string[] | null> {
+  const { data, error } = await supabaseAdmin.from('platform_admins').select('email');
+  if (error) {
+    console.error('[Admin] could not read platform_admins:', error.message);
+    return null;
+  }
+  const env = process.env.ADMIN_EMAILS?.split(',').map((e) => e.trim().toLowerCase()).filter(Boolean) ?? [];
+  return [...new Set([...(data ?? []).map((a) => String(a.email).toLowerCase()), ...env])];
+}
+
+/** Block an email ("someone@site.com") or a whole domain ("site.com"). */
+export async function blockEmailOrDomain(
+  input: string,
+  reason: string,
+  accessToken?: string,
+): Promise<{ ok: boolean; reason?: string }> {
+  const session = await requireAdmin(accessToken);
+  const { parseBlockValue, entryCovers, forgetBlocklist } = await import('@/lib/security/blocklist');
+  const entry = parseBlockValue(input);
+  if (!entry) return { ok: false, reason: 'Enter an email address or a domain such as example.com.' };
+
+  // An admin could not undo a block on themselves.
+  const admins = await adminEmails();
+  if (!admins) return { ok: false, reason: 'Could not check the admin list. Try again.' };
+  if (admins.some((a) => entryCovers(entry, a))) {
+    return { ok: false, reason: 'That would block an admin account.' };
+  }
+
+  const { error } = await supabaseAdmin.from('blocklist').insert({
+    kind: entry.kind,
+    value: entry.value,
+    reason: reason.trim() || null,
+    blocked_by: session.email,
+  });
+  if (error) {
+    if (/duplicate key|unique constraint/i.test(error.message)) return { ok: false, reason: 'That is already blocked.' };
+    console.error('[Admin] block failed:', error.message);
+    return { ok: false, reason: 'Could not save the block.' };
+  }
+  forgetBlocklist();
+  console.warn(`[Admin] ${session.email} blocked ${entry.kind} ${entry.value}`);
+  return { ok: true };
+}
+
+/** Stamps the row as lifted; it is never deleted. */
+export async function unblockEntry(id: string, accessToken?: string): Promise<{ ok: boolean; reason?: string }> {
+  const session = await requireAdmin(accessToken);
+  const { forgetBlocklist } = await import('@/lib/security/blocklist');
+  const { data, error } = await supabaseAdmin
+    .from('blocklist')
+    .update({ unblocked_at: new Date().toISOString(), unblocked_by: session.email })
+    .eq('id', id)
+    .is('unblocked_at', null)
+    .select('kind, value');
+  if (error) {
+    console.error('[Admin] unblock failed:', error.message);
+    return { ok: false, reason: 'Could not lift the block.' };
+  }
+  if (!data?.length) return { ok: false, reason: 'That block was already lifted.' };
+  forgetBlocklist();
+  console.warn(`[Admin] ${session.email} unblocked ${data[0]!.kind} ${data[0]!.value}`);
+  return { ok: true };
+}

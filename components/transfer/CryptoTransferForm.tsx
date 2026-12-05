@@ -1,3 +1,4 @@
+import { MIN_TRANSACTION_USDC, belowTransactionMinimum } from '@/lib/transaction-minimum';
 import { ChainLogo } from '@/components/deposit-withdraw/ChainLogo';
 import { formatFeeSummary } from '@/lib/format-usdc';
 import { usePlatformFeePercent } from '@/lib/hooks/usePlatformFeePercent';
@@ -93,6 +94,8 @@ export function CryptoTransferForm({
   chainBalances,
   solanaBalance,
 }: CryptoTransferFormProps) {
+  const typedUsdc = parseFloat(amount || '0');
+  const belowMinimum = typedUsdc > 0 && belowTransactionMinimum(typedUsdc);
   const transferFeePercent = usePlatformFeePercent("transfer");
   const fundedSources =
     Object.values(chainBalances).filter((b) => (b ?? 0) > 0).length +
@@ -286,7 +289,7 @@ export function CryptoTransferForm({
       <div className="space-y-4 pt-4">
         <button
           type="submit"
-          disabled={loading || isZeroBalance || isOverBalance || !recipientAddress || isFetchingBalance}
+          disabled={loading || isZeroBalance || isOverBalance || belowMinimum || !recipientAddress || isFetchingBalance}
           className="btn-primary w-full h-14 text-lg gap-3 shadow-xl hover:shadow-2xl transition-all disabled:opacity-50"
         >
           {loading ? (
@@ -297,6 +300,8 @@ export function CryptoTransferForm({
             // Now means "more than you hold anywhere", not "more than this one chain" — the
             // router gathers from other networks when a single chain doesn't cover it.
             'Exceeds Total Balance'
+          ) : belowMinimum ? (
+            `Minimum ${MIN_TRANSACTION_USDC} USDC`
           ) : (
             <>
               Send Crypto Now

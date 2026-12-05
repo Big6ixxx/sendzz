@@ -31,20 +31,21 @@ describe('defersInitialize', () => {
 
 describe('payoutSource', () => {
   it('funds per-payout-address chains from the user deposit, not our float', () => {
-    delete process.env.BITNOB_PAYOUT_SOURCE;
     for (const chain of ['base', 'polygon', 'arbitrum', 'optimism']) {
       expect(payoutSource(chain), chain).toBe('onchain');
     }
   });
 
   it('holds Stellar off-chain — a shared address cannot fund a payout directly', () => {
-    delete process.env.BITNOB_PAYOUT_SOURCE;
     expect(payoutSource('stellar')).toBe('offchain');
   });
 
-  it('still honours a deliberate global revert to float funding', () => {
+  it('cannot be switched to float funding from the environment', () => {
     process.env.BITNOB_PAYOUT_SOURCE = 'offchain';
-    expect(payoutSource('base')).toBe('offchain');
-    delete process.env.BITNOB_PAYOUT_SOURCE;
+    try {
+      expect(payoutSource('base')).toBe('onchain');
+    } finally {
+      delete process.env.BITNOB_PAYOUT_SOURCE;
+    }
   });
 });

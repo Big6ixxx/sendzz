@@ -50,7 +50,7 @@ describe('buildSolanaUsdcTransferTx', () => {
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.rentPaidAccounts).toHaveLength(2);
-      expect(r.totalSubunits).toBe(5_050_000n);
+      expect([...r.subunitsByDestination.values()].sort()).toEqual([50_000n, 5_000_000n]);
     }
   });
 

@@ -182,12 +182,13 @@ async function verifiedSolanaAddress(
  * attacker is volume.
  *
  * Returns null for an unknown email, which is inherent to the feature: the sender has to know
- * whether to pre-generate a wallet for somebody who has never signed in.
+ * whether to pre-generate a wallet for somebody who has never signed in. A blocked recipient
+ * returns `{ blocked }`, the message to show the sender.
  */
 export async function lookupRecipientAddress(
   email: string,
   accessToken?: string,
-): Promise<string | null> {
+): Promise<string | null | { blocked: string }> {
   const caller = await requireUser(accessToken);
 
   const limit = await checkRateLimit(RATE_LIMITS.recipientLookup, caller.email);
@@ -197,6 +198,9 @@ export async function lookupRecipientAddress(
     // pre-generating wallets for addresses we declined to look up.
     throw new Error('Too many lookups. Please wait a moment and try again.');
   }
+
+  const { BLOCKED_RECIPIENT_MESSAGE, isEmailBlocked } = await import('@/lib/security/blocklist');
+  if (await isEmailBlocked(email)) return { blocked: BLOCKED_RECIPIENT_MESSAGE };
 
   return readSmartAccountAddress(email);
 }

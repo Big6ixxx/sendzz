@@ -25,6 +25,7 @@ const MACHINE_DETAIL: RegExp[] = [
   /\b(correlation_id|request_id|digest|stack|errorResultXdr)\b/i,
   /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i, // uuids
   /0x[0-9a-f]{16,}/i, // hashes / calldata
+  /\b(details|version):\s|\bviem@/i, // library error footers ("Details: …", "Version: viem@2.x")
 ];
 
 const GENERIC = 'Something went wrong. Please try again.';

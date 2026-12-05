@@ -21,6 +21,7 @@ import {
   type AuthorizationPurpose,
 } from "@/lib/security/transaction-auth";
 import { requestPinReset, verifyPinResetCode } from "@/lib/security/pin-reset";
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from "@/lib/transaction-minimum";
 import {
   CLEARED_LOCKOUT,
   MAX_PIN_ATTEMPTS,
@@ -54,6 +55,23 @@ const AUTHORIZATION_PURPOSES = [
 function isAuthorizationPurpose(value: unknown): value is AuthorizationPurpose {
   return typeof value === "string" &&
     (AUTHORIZATION_PURPOSES as readonly string[]).includes(value);
+}
+
+/** A batch payload carries the total and a comma-separated recipient list (see useBatchSend). */
+function perRecipientBelowMinimum(purpose: AuthorizationPurpose, payload: AuthorizationPayload): boolean {
+  const amount = Number(payload.amount);
+  switch (purpose) {
+    case "transfer":
+    case "crypto_transfer":
+    case "withdrawal":
+      return belowTransactionMinimum(amount);
+    case "batch_send": {
+      const count = String(payload.destination ?? "").split(",").filter((d) => d.trim()).length;
+      return count === 0 || belowTransactionMinimum(amount / count);
+    }
+    default:
+      return false;
+  }
 }
 
 /** The stored PIN state this endpoint reasons about. */
@@ -289,6 +307,9 @@ export async function POST(req: Request) {
       }
       if (!userId) {
         return NextResponse.json({ error: "Your account is still being set up." }, { status: 409 });
+      }
+      if (perRecipientBelowMinimum(purpose, payload as AuthorizationPayload)) {
+        return NextResponse.json({ error: MIN_TRANSACTION_MESSAGE }, { status: 400 });
       }
 
       // The device session out of the signed token, so the authorisation cannot be spent from

@@ -109,6 +109,39 @@ export interface Database {
         Update: { key?: string; window_start?: string; count?: number };
         Relationships: [];
       };
+      blocklist: {
+        Row: {
+          id: string;
+          kind: "email" | "domain";
+          value: string;
+          reason: string | null;
+          blocked_by: string;
+          created_at: string;
+          unblocked_at: string | null;
+          unblocked_by: string | null;
+        };
+        Insert: {
+          id?: string;
+          kind: "email" | "domain";
+          value: string;
+          reason?: string | null;
+          blocked_by: string;
+          created_at?: string;
+          unblocked_at?: string | null;
+          unblocked_by?: string | null;
+        };
+        Update: {
+          id?: string;
+          kind?: "email" | "domain";
+          value?: string;
+          reason?: string | null;
+          blocked_by?: string;
+          created_at?: string;
+          unblocked_at?: string | null;
+          unblocked_by?: string | null;
+        };
+        Relationships: [];
+      };
       ops_alert_log: {
         Row: {
           key: string;

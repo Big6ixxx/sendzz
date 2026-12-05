@@ -2,6 +2,7 @@ import { notifyTransferSent } from '@/lib/email/notify';
 import { friendlyErrorMessage } from '@/lib/errors/appErrors';
 import { redactEmail } from '@/lib/log';
 import { lookupRecipientAddress } from '@/lib/supabase/users';
+import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from '@/lib/transaction-minimum';
 import { recordTransfer } from '@/lib/supabase/transactions';
 import { recordSendIntent } from '@/lib/actions/pendingSend';
 import { executeCircleGaslessBatchTransfer } from '@/lib/web3/circle-actions';
@@ -57,6 +58,10 @@ export async function batchSend({
   const results: SendResult[] = [];
   const total = recipients.length;
 
+  if (belowTransactionMinimum(parseFloat(amount))) {
+    return recipients.map((email) => ({ email, status: 'failed', error: MIN_TRANSACTION_MESSAGE }));
+  }
+
   try {
     // 1. Pre-resolve all identities and JIT wallets
     const transferParams: {
@@ -68,7 +73,12 @@ export async function batchSend({
 
     for (let i = 0; i < recipients.length; i++) {
       const email = recipients[i];
-      let recipientAddress = await lookupRecipientAddress(email);
+      const lookup = await lookupRecipientAddress(email);
+      if (lookup && typeof lookup === 'object') {
+        results.push({ email, status: 'failed', error: lookup.blocked });
+        continue;
+      }
+      let recipientAddress = lookup;
       let isNewUser = false;
 
       if (!recipientAddress) {
@@ -83,7 +93,7 @@ export async function batchSend({
           results.push({
             email,
             status: 'failed',
-            error: "We couldn't set up this recipient. Please try again.",
+            error: data.code === 'recipient_blocked' && data.error ? data.error : "We couldn't set up this recipient. Please try again.",
             detail: data.error || `pre-generate HTTP ${res.status}`,
           });
           continue;
@@ -137,12 +147,15 @@ export async function batchSend({
           });
         } catch (err) {
           console.error('[BatchSend] Consolidation failed:', err);
-          return transferParams.map((p) => ({
-            email: p.email,
-            status: 'failed',
-            error: friendlyErrorMessage(err),
-            detail: rawMessage(err),
-          }));
+          return [
+            ...results,
+            ...transferParams.map((p): SendResult => ({
+              email: p.email,
+              status: 'failed',
+              error: friendlyErrorMessage(err),
+              detail: rawMessage(err),
+            })),
+          ];
         }
         // All funds are on Base now — pay everyone in one batch there.
         plan = {
@@ -156,11 +169,10 @@ export async function batchSend({
         const msg = plan.needsConsolidation
           ? 'Your balance is split across networks. Move funds onto one network (via Bridge) and retry.'
           : 'Insufficient balance for this batch.';
-        return transferParams.map((p) => ({
-          email: p.email,
-          status: 'failed',
-          error: msg,
-        }));
+        return [
+          ...results,
+          ...transferParams.map((p): SendResult => ({ email: p.email, status: 'failed', error: msg })),
+        ];
       }
     }
 
