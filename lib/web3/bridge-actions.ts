@@ -400,6 +400,17 @@ export async function executeSmartBridge(
 
     if (!chain || !usdcAddress) throw new Error('Unsupported chain config');
 
+    // Before the burn: a Solana account we cannot open would leave the USDC burned and undelivered.
+    if (destChain === 'solana') {
+      const [{ solanaClaimRefusal }, { getAccessToken }] = await Promise.all([
+        import('@/lib/actions/solana-claim-check'),
+        import('@privy-io/react-auth'),
+      ]);
+      const token = await getAccessToken().catch(() => null);
+      const refusal = await solanaClaimRefusal(recipientAddress, token ?? undefined);
+      if (refusal) throw new Error(refusal);
+    }
+
     toast.info("Preparing your transfer. We cover the network fee.");
     const ethereumProvider = await embeddedWallet.getEthereumProvider();
     const { bundlerClient, account } = await getCircleClient(ethereumProvider, sourceChain);

@@ -32,6 +32,20 @@ export const SOLANA_SEND_MESSAGES: Record<SolanaSendErrorCode, string> = {
     "This transfer was already submitted. Please don't send it again — it will appear in your history shortly.",
 };
 
+/**
+ * Whether a failed broadcast was refused for certain: preflight ran and rejected it, or the RPC
+ * could not accept the bytes at all. Any other error, including a JSON-RPC internal error or
+ * timeout, may come back after the transaction was forwarded, so it may still land.
+ */
+export function broadcastRefused(err: unknown, raw: string): boolean {
+  const known = classifySolanaSendError(raw);
+  if (known) return known.code !== 'already_landed';
+  return (
+    Array.isArray((err as { logs?: unknown })?.logs) ||
+    /simulation failed|signature verification fail|failed to verify transaction signature|transaction too large|failed to deserialize/i.test(raw)
+  );
+}
+
 export function classifySolanaSendError(raw: string): SolanaSendError | null {
   const msg = raw.toLowerCase();
   const hit = (code: SolanaSendErrorCode): SolanaSendError => ({

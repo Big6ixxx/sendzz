@@ -320,6 +320,20 @@ export async function GET(req: Request) {
     return 0;
   });
 
+  // ── Solana rent reservations no request came back to settle ─────────────────
+  const rentSettled = !slowLane ? 0 : await (async () => {
+    const [{ Connection }, { solanaRpcUrl }, { settleStaleRentReservations, signatureLanded }] = await Promise.all([
+      import('@solana/web3.js'),
+      import('@/lib/solana/rpc'),
+      import('@/lib/solana/rent-once'),
+    ]);
+    const connection = new Connection(solanaRpcUrl(), 'confirmed');
+    return settleStaleRentReservations((sig) => signatureLanded(connection, sig));
+  })().catch((e) => {
+    console.error('[Reconcile] rent reservation settle failed:', e instanceof Error ? e.message : e);
+    return 0;
+  });
+
   // ── Stellar and Solana: swept every slow-lane run until their webhook is set ─
   const [stellar, solana] = slowLane
     ? await Promise.all([sweepRail('stellar'), sweepRail('solana')])
@@ -391,6 +405,7 @@ export async function GET(req: Request) {
     sessionsPruned,
     solanaBackfilled,
     smartAccountsBackfilled,
+    rentSettled,
     refundsOutstanding: { count: owed?.length ?? 0, totalUsdc: owedTotal },
     stranded: stranded?.length ?? 0,
   });

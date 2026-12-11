@@ -16,7 +16,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Info, Loader2, ShieldCheck, Wallet } from 'lucide-react';
+import { AlertCircle, Info, Loader2, ShieldCheck, Wallet } from 'lucide-react';
+import { SOLANA_RECIPIENT_NEEDS_ACCOUNT } from '@/lib/solana/recipient-messages';
 import { SupportedChain } from '@/lib/circle/gateway';
 import { SourceSelector } from '@/components/SourceSelector';
 import type { ChainBalances, SourcePreference } from '@/lib/web3/routing';
@@ -39,6 +40,8 @@ interface CryptoTransferFormProps {
   isZeroBalance: boolean;
   /** Stellar is opt-in: it is only listed once the user has activated it. */
   stellarReady: boolean;
+  /** Only ever true on Solana: an address needing a USDC account we will not open. */
+  solanaRecipientNeedsAccount: boolean;
   handleTransfer: (e: React.FormEvent) => void;
   sourcePref: SourcePreference;
   setSourcePref: (p: SourcePreference) => void;
@@ -88,6 +91,7 @@ export function CryptoTransferForm({
   spendable,
   isZeroBalance,
   stellarReady,
+  solanaRecipientNeedsAccount,
   handleTransfer,
   sourcePref,
   setSourcePref,
@@ -178,6 +182,12 @@ export function CryptoTransferForm({
             <Wallet className="w-4 h-4 text-muted-foreground/50" />
           </div>
         </div>
+        {solanaRecipientNeedsAccount && (
+          <p className="flex gap-2 items-start text-xs text-red-600">
+            <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+            {SOLANA_RECIPIENT_NEEDS_ACCOUNT}
+          </p>
+        )}
       </div>
 
       {selectedChain === 'stellar' && (
@@ -289,7 +299,7 @@ export function CryptoTransferForm({
       <div className="space-y-4 pt-4">
         <button
           type="submit"
-          disabled={loading || isZeroBalance || isOverBalance || belowMinimum || !recipientAddress || isFetchingBalance}
+          disabled={loading || isZeroBalance || isOverBalance || belowMinimum || !recipientAddress || isFetchingBalance || solanaRecipientNeedsAccount}
           className="btn-primary w-full h-14 text-lg gap-3 shadow-xl hover:shadow-2xl transition-all disabled:opacity-50"
         >
           {loading ? (

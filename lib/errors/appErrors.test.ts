@@ -38,6 +38,11 @@ describe('Solana error categories', () => {
     expect(category('[sponsor_refused] This transaction cannot be sponsored.')).toBe('sponsor_refused');
     expect(category('Gas station error: This transaction cannot be sponsored.')).toBe('sponsor_refused');
     expect(category('[ata_rent_limited] limit')).toBe('ata_rent_limited');
+    expect(category('[ata_rent_used] opened before')).toBe('ata_rent_used');
+    expect(category('[ata_rent_external] no USDC account')).toBe('ata_rent_external');
+    expect(category('closed after we set it up ata_claim_used')).toBe('ata_claim_used');
+    expect(category('still being set up ata_rent_busy')).toBe('ata_rent_busy');
+    expect(category('still being set up ata_claim_busy')).toBe('ata_claim_busy');
     expect(category('Gas sponsor error: Bad Gateway')).toBe('service_unavailable');
     expect(category('Gas station error: Circle did not return a sponsored transaction')).toBe('service_unavailable');
   });

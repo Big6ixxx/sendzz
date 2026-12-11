@@ -1,5 +1,5 @@
 /**
- * Platform fees for bridging and external-wallet transfers.
+ * Platform fees for bridging and transfers.
  *
  * These are collected the same way Bitnob's off-ramp fee is: the fee rides along in the SAME
  * user operation as the main transfer, so it either both happens or neither does — there is no
@@ -9,7 +9,7 @@
  * determine throws rather than silently defaulting, matching how the ramp fees behave.
  *
  *   BRIDGE_FEE_PERCENT     — explicit, user-initiated bridges
- *   TRANSFER_FEE_PERCENT   — sends to an external wallet address
+ *   TRANSFER_FEE_PERCENT   — transfers: to an email (single or batch) or an external wallet address
  *   FEE_TREASURY_<CHAIN>   — where the fee is collected, per settlement chain (shared with
  *                            withdrawals; resolved by lib/ramp/fees.ts so there is one map)
  *

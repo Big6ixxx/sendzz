@@ -39,8 +39,15 @@ export async function feePercentFor(
   return getPlatformFeePercent(kind);
 }
 
-/** Whether a chain can collect fees at all — used to fail closed before starting a transfer. */
-export async function hasFeeTreasury(chain: string, accessToken?: string): Promise<boolean> {
+/**
+ * The transfer fee treasury on `chain`, or null. A missing one refuses the send, so it is logged
+ * here, on the server, naming the chain.
+ */
+export async function transferFeeTreasury(chain: string, accessToken?: string): Promise<string | null> {
   await requireUser(accessToken);
-  return getFeeTreasury(chain) !== null;
+  const treasury = getFeeTreasury(chain);
+  if (!treasury) {
+    console.error(`[fees] Transfer refused: no fee treasury on ${chain} (FEE_TREASURY_${chain.toUpperCase()} is not set).`);
+  }
+  return treasury;
 }

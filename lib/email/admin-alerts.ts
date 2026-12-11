@@ -445,6 +445,106 @@ export async function sendSolanaFeePayerAlert(alert: SolanaFeePayerAlert): Promi
   }
 }
 
+export interface SolanaClaimBlockedAlert {
+  subject: string;
+  owner: string;
+  tokenAccount: string;
+  burnTxHash?: string;
+  sourceChain?: string;
+}
+
+/**
+ * A bridge to Solana was burned but its claim refused: we opened the recipient's USDC account
+ * once and they closed it (lib/solana/rent-once). The USDC stays claimable once someone opens
+ * that account again. The caller gates it through lib/ops/alert-cooldown. Never throws.
+ */
+export async function sendSolanaClaimBlockedAlert(alert: SolanaClaimBlockedAlert): Promise<void> {
+  try {
+    const to = parseAdminRecipients(process.env.ADMIN_EMAILS);
+    if (to.length === 0) {
+      console.error(
+        `[AdminAlert] Solana claim blocked but NO admin recipients configured (set ADMIN_EMAILS). Account ${alert.tokenAccount}.`,
+      );
+      return;
+    }
+    const rows: [string, string][] = [
+      ['User', alert.subject],
+      ['Solana wallet', alert.owner],
+      ['USDC account', alert.tokenAccount],
+      ['Burn', alert.burnTxHash ? `${alert.burnTxHash} (${alert.sourceChain ?? 'unknown chain'})` : 'not given'],
+    ];
+    const html = baseTemplate(`
+    <div>
+      <h1 style="font-size: 24px; font-weight: 900; color: #B54708; margin: 0 0 12px 0;">A Solana claim is waiting on you</h1>
+      <p style="font-size: 14px; line-height: 1.7; color: #3f3f3f; margin: 0 0 12px 0;">This user bridged USDC to Solana, but
+        their USDC account was opened on our rent once before and has since been closed, so the claim was refused.
+        The burn has happened. Open the account (or have the user open it), then the claim can be delivered.</p>
+      ${rows
+        .map(([k, v]) => `<p style="font-size: 13px; color: #3f3f3f; margin: 4px 0 0 0;">${esc(k)}: <span style="font-family: 'Courier New', Courier, monospace; word-break: break-all;">${esc(v)}</span></p>`)
+        .join('')}
+    </div>
+  `);
+    const text = [
+      'SOLANA CLAIM BLOCKED',
+      '',
+      'Bridged USDC is burned but its claim was refused: the USDC account was opened on our rent',
+      'once and has since been closed. Open the account, then the claim can be delivered.',
+      '',
+      ...rows.map(([k, v]) => `${k}: ${v}`),
+    ].join('\n');
+    const res = await sendEmail({
+      to,
+      subject: `[Action required] Solana claim blocked for ${alert.owner}`,
+      html,
+      text,
+    });
+    if (!res.success) console.error(`[AdminAlert] solana-claim-blocked email failed: ${res.error}`);
+  } catch (err) {
+    console.error('[AdminAlert] solana-claim-blocked alert threw:', err);
+  }
+}
+
+export interface SolanaRentUnsettledAlert {
+  tokenAccount: string;
+  signature: string | null;
+}
+
+/**
+ * A rent reservation went stale and the RPC has no record of its transaction, so we cannot tell
+ * whether we paid. Sends to and claims for that account are refused until an admin settles it.
+ * The caller gates it through lib/ops/alert-cooldown. Never throws.
+ */
+export async function sendSolanaRentUnsettledAlert(alert: SolanaRentUnsettledAlert): Promise<void> {
+  try {
+    const to = parseAdminRecipients(process.env.ADMIN_EMAILS);
+    if (to.length === 0) {
+      console.error(`[AdminAlert] Solana rent unsettled but NO admin recipients configured (set ADMIN_EMAILS). Account ${alert.tokenAccount}.`);
+      return;
+    }
+    const sig = alert.signature ?? 'none';
+    const steps = [
+      `Look up the transaction ${sig} on a Solana explorer.`,
+      `If it landed: UPDATE solana_rent_paid SET status = 'paid', paid_at = now() WHERE token_account = '${alert.tokenAccount}' AND status = 'reserved';`,
+      `If it never landed: UPDATE solana_rent_paid SET status = 'released' WHERE token_account = '${alert.tokenAccount}' AND status = 'reserved';`,
+    ];
+    const html = baseTemplate(`
+    <div>
+      <h1 style="font-size: 24px; font-weight: 900; color: #B54708; margin: 0 0 12px 0;">A Solana rent record needs settling</h1>
+      <p style="font-size: 14px; line-height: 1.7; color: #3f3f3f; margin: 0 0 12px 0;">We reserved rent to open this USDC account,
+        but the transaction was never confirmed or released and the RPC has no record of it. Sends to and claims for this
+        account are refused until it is settled.</p>
+      <p style="font-size: 13px; color: #3f3f3f; margin: 4px 0 0 0;">USDC account: <span style="font-family: 'Courier New', Courier, monospace; word-break: break-all;">${esc(alert.tokenAccount)}</span></p>
+      ${steps.map((s) => `<p style="font-size: 13px; color: #3f3f3f; margin: 8px 0 0 0; font-family: 'Courier New', Courier, monospace; word-break: break-all;">${esc(s)}</p>`).join('')}
+    </div>
+  `);
+    const text = ['SOLANA RENT RECORD NEEDS SETTLING', '', `USDC account: ${alert.tokenAccount}`, '', ...steps].join('\n');
+    const res = await sendEmail({ to, subject: `[Action required] Solana rent record unsettled for ${alert.tokenAccount}`, html, text });
+    if (!res.success) console.error(`[AdminAlert] solana-rent-unsettled email failed: ${res.error}`);
+  } catch (err) {
+    console.error('[AdminAlert] solana-rent-unsettled alert threw:', err);
+  }
+}
+
 export interface KycReviewAlert {
   userEmail: string;
   sessionId: string;

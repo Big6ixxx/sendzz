@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef } from "react";
 import { usePrivy } from "@privy-io/react-auth";
 import { InstallAppPrompt } from "@/components/pwa/InstallAppPrompt";
-import { type CorridorFee, useCorridorFee } from "@/lib/hooks/useCorridorFee";
 import { redactEmail } from "@/lib/log";
 import { captureReferralFromUrl } from "@/lib/referrals/client";
 import { LandingFooter, LandingHeader } from "./Chrome";
@@ -16,14 +15,7 @@ import { Compare, Cta, Faq, HowItWorks, Safety } from "./Interactive";
 import { CurrencyStrip, Features, Stories } from "./Sections";
 import "./landing.css";
 
-/** "0.5%", or "0.5% plus 0.30 USDC" when the corridor also carries a flat provider fee. */
-function describeFee({ percent, flat }: CorridorFee) {
-  const pct = `${Number(percent.toFixed(2))}%`;
-  return flat > 0 ? `${pct} of the amount plus a flat ${flat.toFixed(2)} USDC` : `${pct} of the amount`;
-}
-
-// The fee quoted is the NGN corridor's, the main one; others are priced separately.
-const faqs = (ngnFee: CorridorFee | null) => [
+const faqs = [
   {
     q: "Is Sendzz non-custodial?",
     a: "On EVM chains and Solana, yes. Only you can sign and move your funds. Opt-in Stellar wallets are also owned by you and kept in secure key infrastructure, but they need a one-time permission that adds Sendzz as a delegated signer, so we can cover reserves, fees and multi-step USDC operations for you. That means Stellar is not strictly non-custodial. Every Stellar payment still needs your signed-in session and your transaction PIN.",
@@ -34,9 +26,7 @@ const faqs = (ngnFee: CorridorFee | null) => [
   },
   {
     q: "Are there any fees?",
-    a: `Sending money between Sendzz accounts is free, and we cover the network gas on every chain we support. Withdrawing to a local bank account costs ${
-      ngnFee ? describeFee(ngnFee) : "a small fee"
-    }. The fee can vary in some countries, and you always see the exact amount before you confirm.`,
+    a: "Sending money carries a small fee, added on top so the recipient gets the full amount, and we cover the network gas on every chain we support. Withdrawing to a local bank account also carries a small fee, which can vary by country. You always see the exact amount before you confirm.",
   },
   {
     q: "What if my recipient doesn’t have Sendzz?",
@@ -72,7 +62,6 @@ function setAfterSignIn(path: string | null) {
 }
 
 export function LandingPage() {
-  const ngnFee = useCorridorFee("NGN");
   const { ready, authenticated, login } = usePrivy();
   const router = useRouter();
 
@@ -135,7 +124,7 @@ export function LandingPage() {
             <HowItWorks />
             <Safety />
             <Cta signedIn={authenticated} onSend={sendTo} />
-            <Faq items={faqs(ngnFee)} />
+            <Faq items={faqs} />
           </main>
           <LandingFooter />
         </div>

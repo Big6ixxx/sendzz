@@ -1,13 +1,15 @@
 'use client';
 
-import { AlertCircle, ShieldCheck, Users } from 'lucide-react';
+import { AlertCircle, Users } from 'lucide-react';
 import { useBatchSend } from './useBatchSend';
+import { formatFeeSummary } from '@/lib/format-usdc';
 
 interface ConfirmStepProps {
   hook: ReturnType<typeof useBatchSend>;
 }
 
 export function ConfirmStep({ hook }: ConfirmStepProps) {
+  const fees = formatFeeSummary(hook.totalAmount, hook.feeTotal, hook.totalWithFees);
   return (
     <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500 text-center">
       <div className="w-24 h-24 bg-foreground text-background rounded-3xl mx-auto flex items-center justify-center shadow-xl rotate-3">
@@ -35,10 +37,15 @@ export function ConfirmStep({ hook }: ConfirmStepProps) {
         </div>
 
         <div className="flex justify-between items-center text-xs font-bold uppercase tracking-wider">
-          <span className="text-muted-foreground">Fees</span>
-          <span className="text-green-600 flex items-center gap-1.5">
-            <ShieldCheck className="w-4 h-4" /> Free
+          <span className="text-muted-foreground">
+            Platform Fee{hook.transferFeePercent !== null ? ` (${hook.transferFeePercent}%)` : ''}
           </span>
+          <span className="tabular-nums">{hook.transferFeePercent === null ? '…' : `${fees.fee} USDC`}</span>
+        </div>
+
+        <div className="flex justify-between items-center text-xs font-bold uppercase tracking-wider">
+          <span className="text-muted-foreground">Total Deducted</span>
+          <span className="tabular-nums">{hook.transferFeePercent === null ? '…' : `${fees.total} USDC`}</span>
         </div>
       </div>
 

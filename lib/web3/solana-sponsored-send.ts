@@ -69,6 +69,7 @@ export async function sendSponsoredSolanaTx(params: {
     transaction: tx
       .serialize({ requireAllSignatures: false, verifySignatures: false })
       .toString("base64"),
+    ...(withdrawalOrderId ? { withdrawalOrderId } : {}),
   });
   const preparedTx = Transaction.from(Buffer.from(String(prepared.transaction), "base64"));
 

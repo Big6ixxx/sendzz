@@ -166,6 +166,17 @@ export async function privySolanaWalletsByEmail(email: string): Promise<string[]
   }
 }
 
+/** Whether `address` is a Sendzz embedded Solana wallet. Throws when Privy cannot be asked. */
+export async function isPrivySolanaWallet(address: string): Promise<boolean> {
+  try {
+    const privyUser = await privy.users().getByWalletAddress({ address });
+    return embeddedSolanaAddresses(privyUser.linked_accounts).includes(address);
+  } catch (err) {
+    if ((err as { status?: number }).status === 404) return false;
+    throw err;
+  }
+}
+
 export async function privySolanaWallets(
   privyUserId: string,
   options?: {

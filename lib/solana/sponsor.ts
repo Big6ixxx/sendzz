@@ -47,8 +47,21 @@ import { solanaRpcUrl } from './rpc';
 import { getFeeTreasury } from '@/lib/fees/platform-fees';
 import { preflightFeePayer } from './fee-payer';
 import { reserveRent } from './rent-quota';
+import {
+  NO_RENT_HOLD,
+  markRentPaid,
+  noteRentSignature,
+  releaseRent,
+  rentCheck,
+  reserveRentOnce,
+  type RentCheck,
+  signatureLanded,
+} from './rent-once';
+import { ASSOCIATED_TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { parseSendRecord } from './send-record';
-import { classifySolanaSendError, SOLANA_SEND_MESSAGES } from './send-errors';
+import { broadcastRefused, classifySolanaSendError, SOLANA_SEND_MESSAGES } from './send-errors';
+import { SOLANA_RECIPIENT_NEEDS_ACCOUNT } from './recipient-messages';
+import { sendzzSolanaOwners } from './sendzz-wallets';
 
 /** Whether any recipient other than our fee treasury is paid less than the minimum. */
 function paysUnderMinimum(byDestination: Map<string, bigint>): boolean {
@@ -83,7 +96,7 @@ const CONFIRM_TIMEOUT_MS = 45_000;
  * How much longer the server keeps watching a "still confirming" send, after answering, to write
  * its history row. Past a blockhash's ~90s life the send has either landed or never will.
  */
-const LATE_CONFIRM_TIMEOUT_MS = 120_000;
+export const LATE_CONFIRM_TIMEOUT_MS = 120_000;
 
 
 interface FeePayerEnv {
@@ -120,6 +133,91 @@ const rentLimited = () =>
     },
     429,
   );
+
+const rentUsed = () =>
+  json(
+    {
+      error:
+        "We already set up a USDC account for this Solana address once, and it has since been " +
+        'closed. Ask the recipient to set it up again themselves, or send on another network.',
+      code: 'ata_rent_used',
+    },
+    409,
+  );
+
+const rentExternal = () =>
+  json(
+    {
+      error: SOLANA_RECIPIENT_NEEDS_ACCOUNT,
+      code: 'ata_rent_external',
+    },
+    422,
+  );
+
+const rentBusy = () =>
+  json(
+    {
+      error: 'This Solana address is still being set up from an earlier transfer. Please try again in a few minutes.',
+      code: 'ata_rent_busy',
+    },
+    409,
+  );
+
+/**
+ * Which token account owners are the payout on the caller's own withdrawal, or a 404 for a
+ * withdrawal that is not theirs. A payout address is the provider's, not a wallet the caller can
+ * close, so it is neither held to once per account nor refused as outside Sendzz; the monthly
+ * quota still applies. A withdrawal not yet sent from before its address was stored has nothing
+ * to compare against, so the account it opens is taken to be its payout.
+ */
+type IsPayout = (owner: string | null) => boolean;
+const NO_PAYOUT: IsPayout = () => false;
+
+async function withdrawalPayout(caller: SessionUser, withdrawalOrderId: unknown): Promise<IsPayout | Response> {
+  if (withdrawalOrderId === undefined) return NO_PAYOUT;
+  if (typeof withdrawalOrderId !== 'string') return json({ error: 'withdrawalOrderId must be a string' }, 400);
+  const { data: row } = caller.userId
+    ? await supabaseAdmin
+        .from('withdrawals')
+        .select('id, provider_metadata, tx_hash')
+        .eq('provider_order_id', withdrawalOrderId)
+        .eq('user_id', caller.userId)
+        .maybeSingle()
+    : { data: null };
+  if (!row) return json({ error: 'Withdrawal not found.' }, 404);
+  const address = (row.provider_metadata as { deposit_address?: unknown } | null)?.deposit_address;
+  if (typeof address === 'string') return (owner) => owner === address;
+  return row.tx_hash ? NO_PAYOUT : (owner) => owner !== null;
+}
+
+const rentRefusal = (check: Exclude<RentCheck, 'free'>) =>
+  check === 'used' ? rentUsed() : check === 'busy' ? rentBusy() : json({ error: UNAVAILABLE }, 503);
+
+/**
+ * The accounts in `created` we would open for someone outside Sendzz, or null when that cannot
+ * be told. We only open USDC accounts for Sendzz users: an outside wallet holds its own key, so
+ * it can close the account and keep our rent. A withdrawal's payout address and our own fee
+ * treasury are the exceptions; neither is a wallet anyone can close on us.
+ */
+async function externalAccounts(
+  tx: Transaction,
+  created: PublicKey[],
+  isPayout: IsPayout,
+): Promise<PublicKey[] | null> {
+  const treasury = solanaFeeTreasury()?.toBase58();
+  const owned = created.map((account) => ({ account, owner: ataOwner(tx, account) }));
+  const toCheck = owned.filter(({ owner }) => !owner || (!isPayout(owner) && owner !== treasury));
+  const ours = await sendzzSolanaOwners(toCheck.flatMap(({ owner }) => (owner ? [owner] : [])));
+  if (!ours) return null;
+  return toCheck.filter(({ owner }) => !owner || !ours.has(owner)).map(({ account }) => account);
+}
+
+function ataOwner(tx: Transaction, account: PublicKey): string | null {
+  const ix = tx.instructions.find(
+    (i) => i.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID) && i.keys[1]?.pubkey.equals(account),
+  );
+  return ix?.keys[2]?.pubkey.toBase58() ?? null;
+}
 
 const sponsorUnfunded = () =>
   json({ error: SOLANA_SEND_MESSAGES.sponsor_unfunded, code: 'sponsor_unfunded' }, 503);
@@ -181,7 +279,10 @@ export async function handleSponsorRequest(
     if (!env) return json({ error: UNAVAILABLE }, 500);
     const { feePayer } = env;
 
-    const { transaction } = (await req.json().catch(() => ({}))) as { transaction?: unknown };
+    const { transaction, withdrawalOrderId } = (await req.json().catch(() => ({}))) as {
+      transaction?: unknown;
+      withdrawalOrderId?: unknown;
+    };
     if (!transaction || typeof transaction !== 'string') {
       return json({ error: 'transaction (base64 string) is required' }, 400);
     }
@@ -220,7 +321,22 @@ export async function handleSponsorRequest(
       if (paysUnderMinimum(verdict.subunitsByDestination)) {
         return json({ error: MIN_TRANSACTION_MESSAGE, code: 'below_minimum' }, 400);
       }
-      const created = await missingAccounts(connection, verdict.rentPaidAccounts);
+      const isPayout = await withdrawalPayout(caller, withdrawalOrderId);
+      if (isPayout instanceof Response) return isPayout;
+      let created = await missingAccounts(connection, verdict.rentPaidAccounts);
+      const external = await externalAccounts(tx, created, isPayout);
+      if (!external) return json({ error: UNAVAILABLE }, 503);
+      if (external.length) return rentExternal();
+      const onceOnly = () => created.filter((a) => !isPayout(ataOwner(tx, a)));
+      const landed = (sig: string) => signatureLanded(connection, sig);
+      let rent = await rentCheck(onceOnly().map((a) => a.toBase58()), landed);
+      if (rent === 'used') {
+        // 'used' can be another send's account that opened a moment ago: its CreateIdempotent
+        // is free now. Only one still missing was closed.
+        created = await missingAccounts(connection, created);
+        rent = await rentCheck(onceOnly().map((a) => a.toBase58()), landed);
+      }
+      if (rent !== 'free') return rentRefusal(rent);
       if (!(await rentAllowed(subject, created.length))) return rentLimited();
       if ((await preflightFeePayer(connection, feePayer, created.length)) === 'insufficient') {
         return sponsorUnfunded();
@@ -294,6 +410,12 @@ export async function handleSponsorRequest(
 export async function handleSubmitRequest(req: Request, caller: SessionUser): Promise<Response> {
   const tag = '[solana/submit]';
   const subject = caller.userId ?? caller.privyUserId;
+  let rent = NO_RENT_HOLD;
+  let broadcast = false;
+  const unlessSent = async (res: Response) => {
+    await releaseRent(rent);
+    return res;
+  };
   try {
     {
       const limit = await checkRateLimit(RATE_LIMITS.sponsor, subject);
@@ -367,31 +489,40 @@ export async function handleSubmitRequest(req: Request, caller: SessionUser): Pr
     }
 
     // A withdrawal hash is only ever attached to the caller's own withdrawal.
-    if (withdrawalOrderId) {
-      const { data: row } = caller.userId
-        ? await supabaseAdmin
-            .from('withdrawals')
-            .select('id')
-            .eq('provider_order_id', withdrawalOrderId)
-            .eq('user_id', caller.userId)
-            .maybeSingle()
-        : { data: null };
-      if (!row) return json({ error: 'Withdrawal not found.' }, 404);
-    }
+    const isPayout = await withdrawalPayout(caller, withdrawalOrderId);
+    if (isPayout instanceof Response) return isPayout;
 
     if (paysUnderMinimum(verdict.subunitsByDestination)) {
       return json({ error: MIN_TRANSACTION_MESSAGE, code: 'below_minimum' }, 400);
     }
     const connection = new Connection(solanaRpcUrl(), 'confirmed');
-    const created = await missingAccounts(connection, verdict.rentPaidAccounts);
+    let created = await missingAccounts(connection, verdict.rentPaidAccounts);
+    const external = await externalAccounts(tx, created, isPayout);
+    if (!external) return json({ error: UNAVAILABLE }, 503);
+    if (external.length) return rentExternal();
     if ((await preflightFeePayer(connection, feePayer, created.length)) === 'insufficient') {
       return sponsorUnfunded();
     }
-    // Last check before our signature goes on, so the quota is held by the time anything can land.
+    // Last checks before our signature goes on, so both are held by the time anything can land.
+    const rentItems = () =>
+      created
+        .map((a) => ({ account: a.toBase58(), owner: ataOwner(tx, a) }))
+        .filter((item) => !isPayout(item.owner));
+    const landed = (sig: string) => signatureLanded(connection, sig);
+    if (rentItems().length) {
+      let once = await reserveRentOnce(rentItems(), subject, landed);
+      if (once.check === 'used') {
+        // As at prepare: an account another send opened a moment ago costs us nothing now.
+        created = await missingAccounts(connection, created);
+        once = rentItems().length ? await reserveRentOnce(rentItems(), subject, landed) : { check: 'free', hold: NO_RENT_HOLD };
+      }
+      if (once.check !== 'free') return rentRefusal(once.check);
+      rent = once.hold;
+    }
     const reserved = await reserveRent(created.length, () =>
       checkRateLimit(RATE_LIMITS.solanaSendAtaRent, subject),
     );
-    if (!reserved) return rentLimited();
+    if (!reserved) return unlessSent(rentLimited());
 
     const circleClient = initiateDeveloperControlledWalletsClient({
       apiKey: env.apiKey,
@@ -406,7 +537,7 @@ export async function handleSubmitRequest(req: Request, caller: SessionUser): Pr
     const signedB64 = response.data?.signedTransaction;
     if (!signedB64) {
       console.error(`${tag} No signedTransaction returned from Circle DCW:`, response);
-      return json({ error: UNAVAILABLE }, 502);
+      return unlessSent(json({ error: UNAVAILABLE }, 502));
     }
 
     // Whatever Circle hands back, what we broadcast is the message the user signed with both
@@ -414,31 +545,33 @@ export async function handleSubmitRequest(req: Request, caller: SessionUser): Pr
     const signed = Transaction.from(Buffer.from(signedB64, 'base64'));
     if (!signed.serializeMessage().equals(tx.serializeMessage())) {
       console.error(`${tag} Circle returned a different message than it was given.`);
-      return json({ error: UNAVAILABLE }, 502);
+      return unlessSent(json({ error: UNAVAILABLE }, 502));
     }
     if (!signed.signatures.find((s) => s.publicKey.equals(owner))?.signature) {
       signed.addSignature(owner, ownerSig);
     }
     if (!signed.verifySignatures(true)) {
       console.error(`${tag} Signed transaction does not verify.`);
-      return json({ error: UNAVAILABLE }, 502);
+      return unlessSent(json({ error: UNAVAILABLE }, 502));
     }
 
     const bytes = signed.serialize();
     const signature = bs58.encode(signed.signature!);
+    if (!(await noteRentSignature(rent, signature))) return unlessSent(json({ error: UNAVAILABLE }, 503));
 
     try {
       await connection.sendRawTransaction(bytes, { preflightCommitment: 'confirmed', maxRetries: 3 });
     } catch (err) {
       const raw = errorText(err);
       const known = classifySolanaSendError(raw);
-      // Already landed is not a failure: fall through and confirm it.
-      if (known?.code !== 'already_landed') {
+      // Unless it was refused for certain, it may have gone out: fall through and confirm it.
+      if (broadcastRefused(err, raw)) {
         console.warn(`${tag} preflight refused ${signature}: ${raw.slice(0, 400)}`);
-        if (known) return json({ error: known.message, code: known.code }, 422);
-        return json({ error: 'This transfer could not be sent. Nothing was sent — please try again.' }, 422);
+        if (known) return unlessSent(json({ error: known.message, code: known.code }, 422));
+        return unlessSent(json({ error: 'This transfer could not be sent. Nothing was sent. Please try again.' }, 422));
       }
     }
+    broadcast = true;
 
     // Broadcast. From here the money may move whether or not we hear back, so the withdrawal
     // learns its hash now.
@@ -456,17 +589,17 @@ export async function handleSubmitRequest(req: Request, caller: SessionUser): Pr
     if (outcome.state === 'failed') {
       const known = classifySolanaSendError(outcome.raw);
       console.warn(`${tag} ${signature} failed on-chain: ${outcome.raw}`);
-      return json(
+      return unlessSent(json(
         {
-          error: known?.message ?? 'This transfer failed on the network. Nothing was sent — please try again.',
+          error: known?.message ?? 'This transfer failed on the network. Nothing was sent. Please try again.',
           code: known?.code ?? 'failed',
           txHash: signature,
         },
         422,
-      );
+      ));
     }
     if (outcome.state === 'expired') {
-      return json({ error: SOLANA_SEND_MESSAGES.blockhash_expired, code: 'blockhash_expired' }, 409);
+      return unlessSent(json({ error: SOLANA_SEND_MESSAGES.blockhash_expired, code: 'blockhash_expired' }, 409));
     }
 
     if (outcome.state === 'pending') {
@@ -475,34 +608,45 @@ export async function handleSubmitRequest(req: Request, caller: SessionUser): Pr
       // written from the page once the chain showed the send, so a closed tab meant a payment
       // with no row. The server keeps watching instead, and writes it here. recordTransfer
       // checks the send against the chain like any other, so `record` gains the caller nothing.
-      if (sendRecord) {
+      if (sendRecord || rent.accounts.length) {
+        const reservedRent = rent;
         after(async () => {
-          const late = await awaitConfirmation(
-            connection,
-            signature,
-            bytes,
-            tx.recentBlockhash!,
-            LATE_CONFIRM_TIMEOUT_MS,
-          );
-          if (late.state !== 'confirmed') {
-            console.warn(`${tag} ${signature} still not confirmed (${late.state}); no history row written.`);
-            return;
+          try {
+            const late = await awaitConfirmation(
+              connection,
+              signature,
+              bytes,
+              tx.recentBlockhash!,
+              LATE_CONFIRM_TIMEOUT_MS,
+            );
+            if (late.state === 'failed' || late.state === 'expired') await releaseRent(reservedRent);
+            if (late.state !== 'confirmed') {
+              console.warn(`${tag} ${signature} still not confirmed (${late.state})${sendRecord ? '; no history row written' : ''}.`);
+              return;
+            }
+            await markRentPaid(reservedRent, signature);
+            if (!sendRecord) return;
+            const { recordTransfer } = await import('@/lib/supabase/transactions');
+            await recordTransfer({
+              recipientEmail: sendRecord.recipient,
+              amount: sendRecord.amount,
+              status: 'completed',
+              note: sendRecord.note,
+              txHash: signature,
+              chain: 'solana',
+            });
+          } catch (e) {
+            console.error(`${tag} late settle of ${signature} failed:`, e instanceof Error ? e.message : e);
           }
-          const { recordTransfer } = await import('@/lib/supabase/transactions');
-          await recordTransfer({
-            recipientEmail: sendRecord.recipient,
-            amount: sendRecord.amount,
-            status: 'completed',
-            note: sendRecord.note,
-            txHash: signature,
-            chain: 'solana',
-          });
         });
       }
       return json({ txHash: signature, pending: true, recordedByServer: !!sendRecord });
     }
+    await markRentPaid(rent, signature);
     return json({ txHash: signature });
   } catch (err) {
+    // Once broadcast it may still land: the reservation keeps its signature and settles when stale.
+    if (!broadcast) await releaseRent(rent);
     console.error(`${tag} Unexpected error:`, err);
     return json({ error: 'Gas sponsorship failed. Please try again shortly.' }, 500);
   }
@@ -525,7 +669,7 @@ type Confirmation =
  * its blockhash is valid, so once that lapses with no status, it never will — the one moment it
  * is safe to tell the user nothing was sent.
  */
-async function awaitConfirmation(
+export async function awaitConfirmation(
   connection: Connection,
   signature: string,
   bytes: Buffer,
@@ -550,9 +694,11 @@ async function awaitConfirmation(
         .catch(() => true);
       if (!valid) {
         // One last look: it may have landed in the final slot before the hash lapsed.
-        const { value: last } = await connection
+        // An RPC error here is not "no record": calling that expired would release rent it paid.
+        const last = await connection
           .getSignatureStatus(signature, { searchTransactionHistory: true })
-          .catch(() => ({ value: null }));
+          .then((r) => r.value, () => undefined);
+        if (last === undefined) return { state: 'pending' };
         if (last?.err) return { state: 'failed', raw: JSON.stringify(last.err) };
         if (last) return { state: last.confirmationStatus === 'processed' ? 'pending' : 'confirmed' };
         return { state: 'expired' };

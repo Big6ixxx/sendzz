@@ -1,3 +1,4 @@
+import { SOLANA_RECIPIENT_NEEDS_ACCOUNT } from '@/lib/solana/recipient-messages';
 import { MIN_TRANSACTION_MESSAGE } from '@/lib/transaction-minimum';
 import { GENERIC_ERROR_MESSAGE, toUserSafeMessage } from './sanitize';
 import { reportClientError } from './report';
@@ -33,6 +34,11 @@ export interface AppError {
     | 'blockhash_expired'
     | 'sponsor_refused'
     | 'ata_rent_limited'
+    | 'ata_rent_used'
+    | 'ata_rent_external'
+    | 'ata_claim_used'
+    | 'ata_rent_busy'
+    | 'ata_claim_busy'
     | 'wallet_not_ready'
     | 'wallet_not_registered'
     | 'insufficient_funds'
@@ -135,6 +141,21 @@ function classify(err: unknown): AppError {
   // payer running out of SOL is not the user's balance.
   if (msg.includes('sponsor_refused') || msg.includes('cannot be sponsored')) {
     return { message: "This transfer isn't one we can cover the network fee for. Please contact support if this keeps happening.", category: 'sponsor_refused', isSilent: false, isAlreadyProcessed: false };
+  }
+  if (msg.includes('ata_rent_used')) {
+    return { message: "We already set up a USDC account for this Solana address once, and it has since been closed. Ask the recipient to set it up again themselves, or send on another network.", category: 'ata_rent_used', isSilent: false, isAlreadyProcessed: false };
+  }
+  if (msg.includes('ata_rent_external')) {
+    return { message: SOLANA_RECIPIENT_NEEDS_ACCOUNT, category: 'ata_rent_external', isSilent: false, isAlreadyProcessed: false };
+  }
+  if (msg.includes('ata_claim_used')) {
+    return { message: "Your Solana USDC account was closed after we set it up, so we cannot set it up again. Please contact support.", category: 'ata_claim_used', isSilent: false, isAlreadyProcessed: false };
+  }
+  if (msg.includes('ata_claim_busy')) {
+    return { message: "Your Solana USDC account is still being set up. Please try again in a few minutes.", category: 'ata_claim_busy', isSilent: false, isAlreadyProcessed: false };
+  }
+  if (msg.includes('ata_rent_busy')) {
+    return { message: "This Solana address is still being set up from an earlier transfer. Please try again in a few minutes.", category: 'ata_rent_busy', isSilent: false, isAlreadyProcessed: false };
   }
   if (msg.includes('ata_rent_limited')) {
     return { message: "You've reached this month's limit for sending to new Solana addresses. Ask the recipient to set up their USDC account first, or send on another network.", category: 'ata_rent_limited', isSilent: false, isAlreadyProcessed: false };

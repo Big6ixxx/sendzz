@@ -328,7 +328,7 @@ export function HowItWorks() {
                   <span className="lp-caret w-0.5 bg-[var(--lp-ink)]" />
                 </div>
               </Step>
-              <Step stepRef={step2Ref} pinned={pinned} delay={0.08} opacity={step2} n={2} title="Pick an amount" body="See exactly what they'll get before you send. The fee line always reads zero.">
+              <Step stepRef={step2Ref} pinned={pinned} delay={0.08} opacity={step2} n={2} title="Pick an amount" body="See exactly what they'll get and what it costs before you send.">
                 <div className="flex min-h-[50.5px] flex-wrap justify-between gap-x-2.5 rounded-2xl bg-white px-4 py-3.5 text-[15px] tabular-nums">
                   <motion.span className="font-semibold">{usdText}</motion.span>
                   <motion.span className="lp-mono text-[var(--lp-muted)]">{ngnText}</motion.span>

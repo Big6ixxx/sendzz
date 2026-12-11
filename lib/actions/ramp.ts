@@ -883,12 +883,10 @@ export async function executeOffRamp(params: {
         consolidated: params.consolidated,
         provider: created.provider,
         bitnobQuoteId: created.provider === "bitnob" ? created.providerRef : undefined,
-        // Kept for Brails too: its address is the customer's for good, and this row is where the
-        // next withdrawal finds it (Brails mints a new one on every request otherwise).
-        bitnobDepositAddress:
-          created.provider === "bitnob" || created.provider === "brails"
-            ? created.providerAccount?.receiveAddress
-            : undefined,
+        // Kept for every provider: Brails's address is the customer's for good, and this row is
+        // where the next withdrawal finds it (Brails mints a new one on every request otherwise).
+        // The Solana sponsor also reads it to know which address is this withdrawal's payout.
+        bitnobDepositAddress: created.providerAccount?.receiveAddress,
         depositMemo: created.providerAccount?.memo,
         feeUsdc: feeCfg.percent > 0 ? fee : undefined,
         feePercent: feeCfg.percent > 0 ? feeCfg.percent : undefined,

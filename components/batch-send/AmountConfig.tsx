@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils';
 import { AlertCircle, ChevronLeft } from 'lucide-react';
 import { useBatchSend } from './useBatchSend';
 import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from '@/lib/transaction-minimum';
+import { formatUsdc, usdcDecimalsFor } from '@/lib/format-usdc';
 
 interface AmountConfigProps {
   hook: ReturnType<typeof useBatchSend>;
@@ -14,7 +15,7 @@ interface AmountConfigProps {
 }
 
 export function AmountConfig({ hook, maxAmount }: AmountConfigProps) {
-  const isOverBalance = hook.totalAmount > maxAmount;
+  const isOverBalance = hook.totalWithFees > maxAmount;
   const belowMinimum = hook.amountUsd > 0 && belowTransactionMinimum(hook.amountUsd);
 
   return (
@@ -88,6 +89,13 @@ export function AmountConfig({ hook, maxAmount }: AmountConfigProps) {
           <span className="text-muted-foreground">Recipients</span>
           <span>{hook.validRecipients.length} People</span>
         </div>
+
+        {hook.feeTotal > 0 && (
+          <div className="flex justify-between text-xs font-bold uppercase tracking-wider">
+            <span className="text-muted-foreground">Platform Fee ({hook.transferFeePercent}%)</span>
+            <span className="tabular-nums">{formatUsdc(hook.feeTotal, usdcDecimalsFor([hook.feeTotal]))} USDC</span>
+          </div>
+        )}
 
         {belowMinimum && (
           <div className="flex gap-2 items-center text-[10px] font-black uppercase text-red-600">

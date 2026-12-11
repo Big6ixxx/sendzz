@@ -56,10 +56,12 @@ export async function executeCircleGaslessTransfer(
   ], targetChain, onBroadcast);
 }
 
+export type FeeRouteLeg = RouteLeg & { fee?: { usdc: string; treasury: string } | null };
+
 /**
  * Execute a routed transfer to a single recipient. The route engine may split the
  * amount across several chains (multi-source); each leg is an independent gasless
- * transfer on its own chain. Returns the tx hash of every leg in order.
+ * transfer on its own chain, its fee in the same operation. Returns the tx hash of every leg in order.
  *
  * Note: legs are NOT atomic across chains. They run sequentially; if a later leg
  * fails, earlier legs have already settled. The caller surfaces partial state.
@@ -67,16 +69,17 @@ export async function executeCircleGaslessTransfer(
 export async function executeRoutedTransfer(
   provider: EIP1193Provider,
   recipientAddress: string,
-  legs: RouteLeg[],
+  legs: FeeRouteLeg[],
   /** Called per leg as each is accepted by the bundler — legs settle independently. */
-  onBroadcast?: (userOpHash: string, leg: RouteLeg) => void | Promise<void>,
+  onBroadcast?: (userOpHash: string, leg: FeeRouteLeg) => void | Promise<void>,
 ): Promise<string[]> {
   const txHashes: string[] = [];
   for (const leg of legs) {
-    const hash = await executeCircleGaslessTransfer(
+    const transfers = [{ recipientAddress, amountUSDC: leg.amount }];
+    if (leg.fee) transfers.push({ recipientAddress: leg.fee.treasury, amountUSDC: leg.fee.usdc });
+    const hash = await executeCircleGaslessBatchTransfer(
       provider,
-      recipientAddress,
-      leg.amount,
+      transfers,
       leg.chain,
       onBroadcast ? (userOpHash) => onBroadcast(userOpHash, leg) : undefined,
     );

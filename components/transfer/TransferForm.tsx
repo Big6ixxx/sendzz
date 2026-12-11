@@ -1,4 +1,6 @@
 import { MIN_TRANSACTION_USDC, belowTransactionMinimum } from '@/lib/transaction-minimum';
+import { maxBeforeFee } from '@/lib/fees/split-legs';
+import { formatFeeSummary } from '@/lib/format-usdc';
 import React from 'react';
 import { SigningProgress } from "@/components/signing/SigningProgress";
 import { type SigningPlan } from "@/lib/signing/plan";
@@ -39,6 +41,8 @@ interface TransferFormProps {
   exchangeRate: number;
   isOverBalance: boolean;
   isZeroBalance: boolean;
+  transferFeePercent: number | null;
+  feeUsdc: number;
   handleTransfer: (e: React.FormEvent) => void;
   smartAddress: string;
   balance: string;
@@ -73,6 +77,8 @@ export function TransferForm({
   exchangeRate,
   isOverBalance,
   isZeroBalance,
+  transferFeePercent,
+  feeUsdc,
   handleTransfer,
   activePlan,
   activeStep = 0,
@@ -209,7 +215,11 @@ export function TransferForm({
             {parseFloat(balance) > 0 && currency === "USD" && (
               <button
                 type="button"
-                onClick={() => setAmount(currency === 'USD' ? balance : (parseFloat(balance) * exchangeRate).toFixed(2))}
+                disabled={transferFeePercent === null}
+                onClick={() => {
+                  if (transferFeePercent === null) return;
+                  setAmount(String(parseFloat(maxBeforeFee(balance, transferFeePercent))));
+                }}
                 className="px-3 py-1 rounded-lg bg-accent/10 text-accent text-[10px] font-black uppercase tracking-widest hover:bg-accent/20 transition-colors"
               >
                 MAX
@@ -238,6 +248,26 @@ export function TransferForm({
         )}
       </div>
 
+      {typedUsdc > 0 && transferFeePercent !== null && transferFeePercent > 0 && (() => {
+        const s = formatFeeSummary(typedUsdc, feeUsdc, typedUsdc + feeUsdc);
+        return (
+          <div className="rounded-2xl bg-muted/40 border border-border px-4 py-3 space-y-2">
+            <div className="flex justify-between text-[11px] text-muted-foreground">
+              <span>Sending</span>
+              <span className="tabular-nums">{s.amount} USDC</span>
+            </div>
+            <div className="flex justify-between text-[11px] text-muted-foreground">
+              <span>Platform Fee ({transferFeePercent}%)</span>
+              <span className="tabular-nums">{s.fee} USDC</span>
+            </div>
+            <div className="flex justify-between text-xs font-bold pt-2 border-t border-border">
+              <span>Total Deducted</span>
+              <span className="tabular-nums">{s.total} USDC</span>
+            </div>
+          </div>
+        );
+      })()}
+
       <div className="space-y-2">
         <div className="flex items-center gap-2 mb-1">
           <MessageSquare className="w-3.5 h-3.5 text-muted-foreground/50" />
@@ -258,7 +288,7 @@ export function TransferForm({
         <SourceSelector
           balances={chainBalances}
           solanaBalance={solanaBalance}
-          requiredAmount={parseFloat(amountUsdc || '0')}
+          requiredAmount={typedUsdc + feeUsdc}
           value={sourcePref}
           onChange={setSourcePref}
         />

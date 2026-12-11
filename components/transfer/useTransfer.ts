@@ -7,8 +7,13 @@ import { describeTransfer } from "@/lib/signing/describe";
 import { type SigningPlan } from "@/lib/signing/plan";
 import { useUserContacts } from "@/components/contacts/useContacts";
 import { useExchangeRate } from "@/lib/hooks/useExchangeRate";
-import { ConnectedWallet } from "@privy-io/react-auth";
-import { executeRoutedTransfer } from "@/lib/web3/circle-actions";
+import { ConnectedWallet, usePrivy } from "@privy-io/react-auth";
+import { executeRoutedTransfer, type FeeRouteLeg } from "@/lib/web3/circle-actions";
+import { feePercentFor } from "@/lib/actions/fees";
+import { feeTreasuries, feeTreasuryGap, treasuryOn } from "@/lib/fees/fee-treasury";
+import { feeSubunits, splitLegsForFee, toSubunits, totalWithFee } from "@/lib/fees/split-legs";
+import { formatFeeSummary } from "@/lib/format-usdc";
+import { usePlatformFeePercent } from "@/lib/hooks/usePlatformFeePercent";
 import { recordSendIntent } from "@/lib/actions/pendingSend";
 import {
   consolidateFundsToChain,
@@ -137,8 +142,11 @@ export function useTransfer({
   const { data: exchangeRate = 1 } = useExchangeRate(isFiat ? currency : "USD");
   const queryClient = useQueryClient();
   const { authorize } = usePinAuthorization();
+  const { getAccessToken } = usePrivy();
+  const freshToken = async () => (await getAccessToken().catch(() => null)) ?? undefined;
 
   const { data: contacts = [] } = useUserContacts(senderEmail);
+  const transferFeePercent = usePlatformFeePercent("transfer");
 
   // A recipient handed in from outside (a contact's "send" button) fills the field, while
   // rendering; the parent is then told it has been taken, after commit.
@@ -269,21 +277,29 @@ export function useTransfer({
       setStatus("");
       return;
     }
-    if (valUsdc >= twoFaThreshold) {
-      if (!twoFaEnabled) {
-        toast.error(
-          `Transfers over ${twoFaThreshold} USDC require 2FA. Please enable it in Settings.`,
-        );
-        setLoading(false);
-        return;
-      }
-      // 2FA Required - open modal without sending OTP. The PIN comes after it, in
-      // authorizeAndSend — see the note there on why that order and not the reverse.
-      setTwoFaModalOpen(true);
-      return;
-    }
-
     await authorizeAndSend();
+  };
+
+  const pinnedLabel = () => {
+    const chain = sourcePref.mode === "single" ? sourcePref.chain : "base";
+    return chain === "solana"
+      ? "Solana"
+      : chain === "stellar"
+        ? "Stellar"
+        : CHAIN_NAMES[chain as SupportedChain] ?? chain;
+  };
+
+  // The chains the send will pay on, planned the way executeTransferActual plans it. Null when
+  // the pinned chain cannot cover it, which executeTransferActual would refuse anyway.
+  const feeChainsFor = (totalUsdc: string): string[] | null => {
+    if (sourcePref.mode !== "single") return ["base"];
+    const balances: ChainBalances =
+      chainBalances && Object.keys(chainBalances).length > 0 ? chainBalances : { base: parseFloat(balance) || 0 };
+    const plan = planTransferRoute(totalUsdc, balances, {
+      homeChain: sourcePref.chain as SupportedChain,
+      source: sourcePref,
+    });
+    return plan.feasible ? plan.legs.map((l) => l.chain) : null;
   };
 
   /**
@@ -295,7 +311,52 @@ export function useTransfer({
    * routinely outliving the token it was supposed to protect. Asking last also matches what
    * the user is doing: the PIN is the moment they commit, not a hurdle on the way to deciding.
    */
-  const authorizeAndSend = async () => {
+  const authorizeAndSend = async (afterTwoFa = false) => {
+    const accessToken = await freshToken();
+    let feePercent: number;
+    try {
+      feePercent = await feePercentFor("transfer", accessToken);
+    } catch (err) {
+      console.error("[Transfer] Could not read the transfer fee:", err);
+      toast.error("Transfers are unavailable right now. Please try again shortly.");
+      setLoading(false);
+      setStatus("");
+      return;
+    }
+    const totalUsdc = totalWithFee(amountUsdc, feePercent);
+    const feeChains = feeChainsFor(totalUsdc);
+    const refusal =
+      parseFloat(totalUsdc) > parseFloat(balance)
+        ? "Your balance doesn't cover this amount and the fee."
+        : !feeChains
+          ? `${pinnedLabel()} doesn't hold enough for this transfer.`
+          : feePercent > 0
+            ? await feeTreasuryGap(feeChains, accessToken)
+            : null;
+    if (refusal) {
+      toast.error(refusal);
+      setLoading(false);
+      setStatus("");
+      return;
+    }
+    // On what leaves the wallet, fee as read now. The modal opens without sending an OTP; the
+    // PIN comes after it, for the reason above.
+    if (!afterTwoFa && parseFloat(totalUsdc) >= twoFaThreshold) {
+      if (!twoFaEnabled) {
+        toast.error(`Transfers over ${twoFaThreshold} USDC require 2FA. Please enable it in Settings.`);
+        setLoading(false);
+        setStatus("");
+        return;
+      }
+      setTwoFaModalOpen(true);
+      return;
+    }
+    const fee = formatFeeSummary(
+      Number(toSubunits(amountUsdc)) / 1e6,
+      Number(feeSubunits(amountUsdc, feePercent)) / 1e6,
+      parseFloat(totalUsdc),
+    );
+
     // The step list comes from the SAME selection the transfer will run, not from a guess
     // made beside the UI. A balance spread over three networks means three extra
     // confirmations, and the user is told that before they agree — not when the second
@@ -307,7 +368,7 @@ export function useTransfer({
 
     const gatherFrom = selectConsolidationSources({
       targetChain: "base",
-      requiredAmount: amountUsdc,
+      requiredAmount: totalUsdc,
       balances: balancesForRoute,
       solanaBalance: solanaSource?.balance,
       stellarBalance,
@@ -328,8 +389,15 @@ export function useTransfer({
       amount: `$${parseFloat(amountUsdc || "0").toFixed(2)}`,
       destination: recipientEmail,
       warning: "Once it is sent it cannot be reversed.",
-      // The note is the only thing the headline does not already carry.
-      details: memo ? [{ label: "Note", value: memo }] : undefined,
+      details: [
+        ...(feePercent > 0
+          ? [
+              { label: `Platform fee (${feePercent}%)`, value: `${fee.fee} USDC` },
+              { label: "Total deducted", value: `${fee.total} USDC` },
+            ]
+          : []),
+        ...(memo ? [{ label: "Note", value: memo }] : []),
+      ],
       plan,
       confirmLabel: "Send",
     });
@@ -343,7 +411,7 @@ export function useTransfer({
 
     setActivePlan(plan);
     setActiveStep(0);
-    await executeTransferActual(authorization);
+    await executeTransferActual(authorization, feePercent);
   };
 
   const handleTwoFaSubmit = async (
@@ -358,7 +426,7 @@ export function useTransfer({
       if (method === "passkey") {
         // Passkey is already verified; the PIN is still required before anything moves.
         setTwoFaModalOpen(false);
-        await authorizeAndSend();
+        await authorizeAndSend(true);
         return;
       }
 
@@ -390,7 +458,7 @@ export function useTransfer({
 
       setTwoFaModalOpen(false);
       setTwoFaOtpId(null);
-      await authorizeAndSend();
+      await authorizeAndSend(true);
     } catch (err: unknown) {
       const errorMessage = err instanceof Error ? err.message : "Invalid code";
       setTwoFaError(errorMessage);
@@ -403,13 +471,12 @@ export function useTransfer({
     setTwoFaLoading(true);
     setTwoFaError(null);
     try {
-      const valUsdc = parseFloat(amountUsdc);
       const res = await fetch("/api/2fa/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           actionType: "transfer",
-          payload: { amount: valUsdc, recipientEmail, note: memo },
+          payload: { amount: parseFloat(totalWithFee(amountUsdc, transferFeePercent ?? 0)), recipientEmail, note: memo },
         }),
       });
       const data = await res.json();
@@ -424,7 +491,7 @@ export function useTransfer({
     }
   };
 
-  const executeTransferActual = async (authorization: string) => {
+  const executeTransferActual = async (authorization: string, feePercent: number) => {
     if (!amount || !recipientEmail || !embeddedProvider) return;
     setLoading(true);
     setLastCompletedTransfer(null);
@@ -475,6 +542,8 @@ export function useTransfer({
 
       const provider = await embeddedProvider.getEthereumProvider();
 
+      const totalUsdc = totalWithFee(amountUsdc, feePercent);
+
       // Source funds from wherever the sender holds them. The recipient owns the same
       // address on every EVM chain, so each leg is a plain same-chain transfer — no bridge.
       const balancesForRoute: ChainBalances =
@@ -484,18 +553,12 @@ export function useTransfer({
 
       let plan;
       if (sourcePref.mode === "single") {
-        plan = planTransferRoute(amountUsdc, balancesForRoute, {
+        plan = planTransferRoute(totalUsdc, balancesForRoute, {
           homeChain: sourcePref.chain as SupportedChain,
           source: sourcePref,
         });
         if (!plan.feasible) {
-          const label =
-            sourcePref.chain === "solana"
-              ? "Solana"
-              : sourcePref.chain === "stellar"
-                ? "Stellar"
-                : CHAIN_NAMES[sourcePref.chain as SupportedChain] ?? sourcePref.chain;
-          toast.error(`${label} doesn't hold enough for this transfer.`);
+          toast.error(`${pinnedLabel()} doesn't hold enough for this transfer.`);
           setLoading(false);
           setStatus("");
           return;
@@ -504,12 +567,12 @@ export function useTransfer({
         // Default (AUTO) mode: Always send on a single chain (Base).
         // Direct single-chain send if Base holds enough; consolidate to Base first if split across networks.
         const baseBal = balancesForRoute.base ?? 0;
-        if (baseBal >= parseFloat(amountUsdc)) {
+        if (baseBal >= parseFloat(totalUsdc)) {
           plan = {
             feasible: true,
-            legs: [{ chain: "base" as SupportedChain, amount: amountUsdc }],
+            legs: [{ chain: "base" as SupportedChain, amount: totalUsdc }],
             totalAvailable: baseBal,
-            requested: parseFloat(amountUsdc),
+            requested: parseFloat(totalUsdc),
             multiSource: false,
           };
         } else {
@@ -518,52 +581,69 @@ export function useTransfer({
             feasible: false,
             legs: [],
             totalAvailable: evmTotal,
-            requested: parseFloat(amountUsdc),
+            requested: parseFloat(totalUsdc),
             multiSource: false,
           };
         }
       }
 
+      const covered =
+        plan.feasible ||
+        plan.totalAvailable + (solanaSource?.balance ?? 0) + (stellarBalance ?? 0) + 1e-9 >= parseFloat(totalUsdc);
+      if (!covered) throw new Error("Insufficient balance to complete this transfer.");
+
+      // Before anything is bridged: a chain with no treasury refuses rather than sending fee-free.
+      let treasuries: Record<string, string> = {};
+      if (feePercent > 0) {
+        const read = await feeTreasuries(
+          plan.feasible ? plan.legs.map((l) => l.chain) : ["base"],
+          await freshToken(),
+        );
+        if ("error" in read) throw new Error(read.error);
+        treasuries = read.treasuries;
+      }
+
       if (!plan.feasible) {
         // EVM alone can't cover it — pull in Solana or Stellar (bridged to Base) if that closes
         // the gap, then send everything from Base.
-        const solBal = solanaSource?.balance ?? 0;
         const stelBal = stellarBalance ?? 0;
-        if (plan.totalAvailable + solBal + stelBal + 1e-9 >= parseFloat(amountUsdc)) {
-          setStatus("Preparing your transfer…");
+        setStatus("Preparing your transfer…");
 
-          const stellarSource = stellarSourceFor(
-            { walletId: stellarWalletId, address: stellarAddress },
-            stelBal,
-            embeddedProvider,
-          );
+        const stellarSource = stellarSourceFor(
+          { walletId: stellarWalletId, address: stellarAddress },
+          stelBal,
+          embeddedProvider,
+        );
 
-          await consolidateFundsToChain(embeddedProvider, {
-            targetChain: "base",
-            requiredAmount: amountUsdc,
-            balances: balancesForRoute,
-            recipient: smartAddress,
-            solana: solanaSource,
-            stellar: stellarSource,
-            // Not forwarded: the bridge engine narrates its own legs ("Bridging from base…",
-            // "Delivering on Arbitrum…") and that is not the transaction the user started. The
-            // step INDEX is still surfaced, which is what advances the tracker they were shown.
-            onStatus: undefined,
-            // Pinned, not advanced per source: `onSourceStart` emits the source index, and every
-            // source now belongs to the same single gather step. Forwarding it would march the
-            // tracker on while the gathering was still running.
-            onSourceStart: () => setActiveStep(0),
-          });
-          plan = {
-            feasible: true,
-            legs: [{ chain: "base", amount: amountUsdc }],
-            totalAvailable: parseFloat(amountUsdc),
-            requested: parseFloat(amountUsdc),
-            multiSource: false,
-          };
-        } else {
-          throw new Error("Insufficient balance to complete this transfer.");
-        }
+        await consolidateFundsToChain(embeddedProvider, {
+          targetChain: "base",
+          requiredAmount: totalUsdc,
+          balances: balancesForRoute,
+          recipient: smartAddress,
+          solana: solanaSource,
+          stellar: stellarSource,
+          // Not forwarded: the bridge engine narrates its own legs ("Bridging from base…",
+          // "Delivering on Arbitrum…") and that is not the transaction the user started. The
+          // step INDEX is still surfaced, which is what advances the tracker they were shown.
+          onStatus: undefined,
+          // Pinned, not advanced per source: `onSourceStart` emits the source index, and every
+          // source now belongs to the same single gather step. Forwarding it would march the
+          // tracker on while the gathering was still running.
+          onSourceStart: () => setActiveStep(0),
+        });
+        plan = {
+          feasible: true,
+          legs: [{ chain: "base", amount: totalUsdc }],
+          totalAvailable: parseFloat(totalUsdc),
+          requested: parseFloat(totalUsdc),
+          multiSource: false,
+        };
+      }
+
+      const legs: FeeRouteLeg[] = [];
+      for (const leg of splitLegsForFee(plan.legs as { chain: SupportedChain; amount: string }[], amountUsdc)) {
+        const fee = parseFloat(leg.fee) > 0 ? { usdc: leg.fee, treasury: treasuryOn(treasuries, leg.chain) } : null;
+        legs.push({ chain: leg.chain, amount: leg.amount, fee });
       }
 
       // Whatever gathering was needed is done; the last step is the send itself.
@@ -578,7 +658,7 @@ export function useTransfer({
       const txHashes = await executeRoutedTransfer(
         provider,
         recipientAddress as string,
-        plan.legs as { chain: SupportedChain; amount: string }[],
+        legs,
         // One intent per leg, filed as each is accepted. Legs settle independently, so a route
         // that dies halfway still leaves a record of the parts that went through.
         (userOpHash, leg) =>
@@ -618,7 +698,7 @@ export function useTransfer({
         chain: plan.legs[0]?.chain,
         // A send gathered from several networks is one transaction per network, each moving its
         // own share. The ledger checks every one; the first alone never covers the full amount.
-        legs: plan.legs.map((leg, i) => ({
+        legs: legs.map((leg, i) => ({
           chain: leg.chain,
           txHash: txHashes[i],
           amount: parseFloat(leg.amount),
@@ -663,7 +743,13 @@ export function useTransfer({
     setLoading(false);
   };
 
-  const isOverBalance = parseFloat(amountUsdc || "0") > parseFloat(balance);
+  const feeUsdc =
+    transferFeePercent !== null && parseFloat(amountUsdc || "0") > 0
+      ? Number(feeSubunits(amountUsdc, transferFeePercent)) / 1e6
+      : 0;
+  const isOverBalance =
+    parseFloat(amountUsdc || "0") > 0 &&
+    toSubunits(totalWithFee(amountUsdc, transferFeePercent ?? 0)) > toSubunits(balance || "0");
   const isZeroBalance = parseFloat(balance) === 0;
 
   return {
@@ -697,6 +783,8 @@ export function useTransfer({
     exchangeRate,
     isOverBalance,
     isZeroBalance,
+    transferFeePercent,
+    feeUsdc,
     handleTransfer,
     recipientCheck,
     twoFaModalOpen,

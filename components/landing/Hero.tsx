@@ -4,7 +4,6 @@ import { AnimatePresence, animate, motion, useInView, useSpring } from "framer-m
 import Image from "next/image";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getDisplayOffRampRate } from "@/lib/actions/ramp";
-import { useCorridorFee } from "@/lib/hooks/useCorridorFee";
 import { AnimatedNumber, EASE, EASE_IN_OUT, Label, MEDIA, Magnetic, useMedia } from "./motion";
 
 /* ── Calculator ─────────────────────────────────────────────────────────── */
@@ -83,7 +82,6 @@ function Calculator({ onSend }: { onSend: () => void }) {
   const [sent, setSent] = useState(false);
   const burstHost = useRef<HTMLSpanElement>(null);
   const reduce = useMedia(MEDIA.reduce);
-  const corridorFee = useCorridorFee(code);
 
   useEffect(() => {
     if (live[code] != null) return;
@@ -102,10 +100,6 @@ function Calculator({ onSend }: { onSend: () => void }) {
   const isLive = live[code] != null;
   const rate = live[code] ?? currency.fallback;
   const amount = Math.min(Number(raw) || 0, 9_999_999);
-  // Sending by email is free. A bank payout carries its corridor's fee, charged on top of the
-  // amount as a real withdrawal is: they receive the full amount, the fee comes from the sender.
-  const byEmail = code === "USD";
-  const fee = byEmail ? 0 : corridorFee ? (amount * corridorFee.percent) / 100 + corridorFee.flat : null;
   const received = amount * rate;
 
   const send = () => {
@@ -152,10 +146,6 @@ function Calculator({ onSend }: { onSend: () => void }) {
       </div>
 
       <dl className="flex flex-col gap-2 px-1.5 py-1 text-[14px] leading-5 text-[var(--lp-muted)]">
-        <div className="flex justify-between gap-4">
-          <dt>Fees</dt>
-          <dd className="font-semibold text-[var(--lp-ink)]">{fee == null ? "…" : `$${money(fee)}`}</dd>
-        </div>
         <div className="flex justify-between gap-4">
           <dt>{isLive ? "Live mid-market rate" : "Indicative rate"}</dt>
           <dd className="lp-mono whitespace-nowrap text-[var(--lp-ink)]">
@@ -409,7 +399,7 @@ export function Hero({ onAction }: { onAction: () => void }) {
             </AnimatePresence>
             <div className="absolute bottom-0 right-0 flex h-[43.5px] items-center gap-2 rounded-full bg-[var(--lp-ink)] px-[18px]">
               <span className="lp-pulse size-2 rounded-full bg-[var(--lp-green)]" />
-              <span className="lp-mono text-[13px] leading-[19.5px] text-[var(--lp-cream)]">Arrived in 1.4s · $0 fees</span>
+              <span className="lp-mono text-[13px] leading-[19.5px] text-[var(--lp-cream)]">Arrived in 1.4s · $0 gas</span>
             </div>
           </div>
         </motion.div>

@@ -66,6 +66,8 @@ export function TransferModule({
     exchangeRate,
     isOverBalance,
     isZeroBalance,
+    transferFeePercent,
+    feeUsdc,
     handleTransfer,
     recipientCheck,
     twoFaModalOpen,
@@ -170,6 +172,8 @@ export function TransferModule({
           exchangeRate={exchangeRate}
           isOverBalance={isOverBalance}
           isZeroBalance={isZeroBalance}
+          transferFeePercent={transferFeePercent}
+          feeUsdc={feeUsdc}
           handleTransfer={handleTransfer}
           smartAddress={smartAddress}
           balance={balance}
@@ -200,6 +204,7 @@ export function TransferModule({
           isOverBalance={cryptoTransfer.isOverBalance}
           isZeroBalance={cryptoTransfer.isZeroBalance}
           stellarReady={cryptoTransfer.stellarReady}
+          solanaRecipientNeedsAccount={cryptoTransfer.solanaRecipientNeedsAccount}
           handleTransfer={cryptoTransfer.handleTransfer}
           sourcePref={cryptoTransfer.sourcePref}
           setSourcePref={cryptoTransfer.setSourcePref}

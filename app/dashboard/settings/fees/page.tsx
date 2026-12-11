@@ -224,7 +224,7 @@ export default function HelpCenterPage() {
                 <div className="text-right flex flex-col items-end">
                   <div className="flex items-center gap-1.5 text-green-400 bg-green-400/10 px-2 py-1 rounded-md">
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    <span className="text-[10px] font-black uppercase tracking-widest">100% Free</span>
+                    <span className="text-[10px] font-black uppercase tracking-widest">Small Fee</span>
                   </div>
                   <p className="text-[10px] uppercase font-bold text-muted-foreground mt-1.5">Gas is Sponsored</p>
                 </div>

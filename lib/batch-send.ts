@@ -5,6 +5,8 @@ import { lookupRecipientAddress } from '@/lib/supabase/users';
 import { MIN_TRANSACTION_MESSAGE, belowTransactionMinimum } from '@/lib/transaction-minimum';
 import { recordTransfer } from '@/lib/supabase/transactions';
 import { recordSendIntent } from '@/lib/actions/pendingSend';
+import { feeTreasuries, treasuryOn } from '@/lib/fees/fee-treasury';
+import { feeSubunits, fromSubunits, totalWithFee } from '@/lib/fees/split-legs';
 import { executeCircleGaslessBatchTransfer } from '@/lib/web3/circle-actions';
 import { consolidateFundsToChain } from '@/lib/web3/bridge-actions';
 import { planBatchRoute, type ChainBalances, type SolanaSource, type StellarSource } from '@/lib/web3/routing';
@@ -22,13 +24,11 @@ export interface SendResult {
 
 const rawMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/**
- * Sends USDC to multiple recipients in a SINGLE atomic batch.
- * This requires only ONE Privy signature.
- */
+/** Sends USDC to multiple recipients, one batched user operation per chain, fee included. */
 export async function batchSend({
   recipients,
   amount,
+  feePercent,
   note,
   provider,
   chainBalances,
@@ -38,9 +38,11 @@ export async function batchSend({
   stellarSource,
   onStatus,
   onProgress,
+  accessToken,
 }: {
   recipients: string[];
   amount: string;
+  feePercent: number;
   note?: string;
   provider: EIP1193Provider;
   /** Per-chain EVM balances; the batch is routed across chains accordingly. */
@@ -54,6 +56,8 @@ export async function batchSend({
   stellarSource?: StellarSource;
   onStatus?: (status: string) => void;
   onProgress?: (done: number, total: number, result: SendResult) => void;
+  /** Sent with the fee reads, so a stale session cookie does not refuse the batch. */
+  accessToken?: string;
 }): Promise<SendResult[]> {
   const results: SendResult[] = [];
   const total = recipients.length;
@@ -111,29 +115,57 @@ export async function batchSend({
 
     if (transferParams.length === 0) return results;
 
+    const eachWithFee = totalWithFee(amount, feePercent);
+    // Every recipient still to pay fails the same way, each reported as it would be when sent.
+    const failAll = (error: string, detail?: string): SendResult[] => {
+      for (const p of transferParams) {
+        const result: SendResult = { email: p.email, status: 'failed', error, ...(detail ? { detail } : {}) };
+        results.push(result);
+        onProgress?.(results.length, total, result);
+      }
+      return results;
+    };
+    const feeEach = feeSubunits(amount, feePercent);
+
     // 2. Route the payout across chains. Each recipient is paid wholly on one chain,
     //    so we send one batched UserOp per chain (recipients share an address across
     //    EVM chains, so the chosen chain doesn't matter to them).
     const balancesForRoute: ChainBalances =
       chainBalances && Object.keys(chainBalances).length > 0
         ? chainBalances
-        : { base: parseFloat(amount) * transferParams.length }; // legacy: all on Base
+        : { base: parseFloat(eachWithFee) * transferParams.length };
 
-    let plan = planBatchRoute(amount, transferParams.length, balancesForRoute, {
+    let plan = planBatchRoute(eachWithFee, transferParams.length, balancesForRoute, {
       homeChain: 'base',
     });
 
-    if (!plan.feasible) {
+    // Before anything is bridged, and only once the funds are known to cover it: a chain with no
+    // treasury refuses rather than sending fee-free.
+    let treasuries: Record<string, string> = {};
+    const treasuryRefusal = async (chains: string[]): Promise<SendResult[] | null> => {
+      if (feeEach <= 0n) return null;
+      const read = await feeTreasuries(chains, accessToken);
+      if ('error' in read) return failAll(read.error);
+      treasuries = read.treasuries;
+      return null;
+    };
+
+    if (plan.feasible) {
+      const refused = await treasuryRefusal(plan.groups.map((g) => g.chain));
+      if (refused) return refused;
+    } else {
       // Funds too fragmented (or partly on Solana or Stellar) to pay everyone on a single chain.
       // If the combined balance covers it, bridge everything onto Base and run one batch
       // there; otherwise fail with a clear reason.
-      const requiredTotal = parseFloat(amount) * transferParams.length;
+      const requiredTotal = parseFloat(eachWithFee) * transferParams.length;
       const solBal = solanaSource?.balance ?? 0;
       const stelBal = stellarSource?.balance ?? 0;
       const fundsSuffice =
         plan.needsConsolidation ||
         plan.totalAvailable + solBal + stelBal + 1e-9 >= requiredTotal;
       if (fundsSuffice && wallet && smartAddress) {
+        const refused = await treasuryRefusal(['base']);
+        if (refused) return refused;
         try {
           onStatus?.('Preparing your transfer…');
           await consolidateFundsToChain(wallet, {
@@ -147,15 +179,7 @@ export async function batchSend({
           });
         } catch (err) {
           console.error('[BatchSend] Consolidation failed:', err);
-          return [
-            ...results,
-            ...transferParams.map((p): SendResult => ({
-              email: p.email,
-              status: 'failed',
-              error: friendlyErrorMessage(err),
-              detail: rawMessage(err),
-            })),
-          ];
+          return failAll(friendlyErrorMessage(err), rawMessage(err));
         }
         // All funds are on Base now — pay everyone in one batch there.
         plan = {
@@ -169,10 +193,7 @@ export async function batchSend({
         const msg = plan.needsConsolidation
           ? 'Your balance is split across networks. Move funds onto one network (via Bridge) and retry.'
           : 'Insufficient balance for this batch.';
-        return [
-          ...results,
-          ...transferParams.map((p): SendResult => ({ email: p.email, status: 'failed', error: msg })),
-        ];
+        return failAll(msg);
       }
     }
 
@@ -185,12 +206,13 @@ export async function batchSend({
 
       let txHash: string;
       try {
+        const transfers = slice.map((p) => ({ recipientAddress: p.recipientAddress, amountUSDC: p.amountUSDC }));
+        if (feeEach > 0n) {
+          transfers.push({ recipientAddress: treasuryOn(treasuries, group.chain), amountUSDC: fromSubunits(feeEach * BigInt(slice.length)) });
+        }
         txHash = await executeCircleGaslessBatchTransfer(
           provider,
-          slice.map((p) => ({
-            recipientAddress: p.recipientAddress,
-            amountUSDC: p.amountUSDC,
-          })),
+          transfers,
           group.chain,
           // File an intent per recipient the moment the bundler accepts, so a batch whose
           // confirmation times out is still recoverable. One intent each rather than one for the

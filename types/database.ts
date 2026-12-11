@@ -109,6 +109,39 @@ export interface Database {
         Update: { key?: string; window_start?: string; count?: number };
         Relationships: [];
       };
+      solana_rent_paid: {
+        Row: {
+          token_account: string;
+          owner: string | null;
+          status: "reserved" | "paid" | "released";
+          signature: string | null;
+          paid_for: string | null;
+          reserved_at: string;
+          paid_at: string | null;
+          created_at: string;
+        };
+        Insert: {
+          token_account: string;
+          owner?: string | null;
+          status?: "reserved" | "paid" | "released";
+          signature?: string | null;
+          paid_for?: string | null;
+          reserved_at?: string;
+          paid_at?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          token_account?: string;
+          owner?: string | null;
+          status?: "reserved" | "paid" | "released";
+          signature?: string | null;
+          paid_for?: string | null;
+          reserved_at?: string;
+          paid_at?: string | null;
+          created_at?: string;
+        };
+        Relationships: [];
+      };
       blocklist: {
         Row: {
           id: string;

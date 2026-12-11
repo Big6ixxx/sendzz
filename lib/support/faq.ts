@@ -101,13 +101,13 @@ export const FAQ_SECTIONS: FaqSection[] = [
         id: "fees",
         question: "What fees do you charge?",
         answer:
-          "We charge a fee on bridging between networks, on withdrawals to a bank, and on transfers sent on chain. Sending to someone by email is free. Every one of these is small, well below what you would normally pay elsewhere for the same thing. Whatever applies is shown in full before you confirm, on the 'Total Deducted' line, and nothing is taken after it.",
+          "A fee can apply to bridging between networks, to withdrawals to a bank, and to transfers, whether sent by email or on chain. Every one of these is small, well below what you would normally pay elsewhere for the same thing. Whatever applies is shown in full before you confirm, on the 'Total Deducted' line, and nothing is taken after it.",
       },
       {
         id: "free-transfers",
-        question: "Is sending to another Sendzz user free?",
+        question: "What does sending to another Sendzz user cost?",
         answer:
-          "Yes. Sending by email costs nothing: no fee from us and no gas for you. You only pay when money moves onto a bank account, bridges between networks, or goes out on chain to an external wallet.",
+          "A small transfer fee, shown before you confirm. There is never gas to pay. The fee is added on top of the amount, so the recipient gets exactly what you sent, and the 'Total Deducted' line shows what leaves your balance.",
       },
       {
         id: "exchange-rate",

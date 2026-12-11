@@ -36,6 +36,8 @@ import {
 import { isAddress } from "viem";
 import { isStellarReady, useStellarWallet } from "@/hooks/useStellarWallet";
 import { privySolanaAddress } from '@/lib/solana/privy-address';
+import { solanaRecipientCheck } from '@/lib/actions/solana-recipient-check';
+import { SOLANA_RECIPIENT_NEEDS_ACCOUNT } from '@/lib/solana/recipient-messages';
 
 export interface CrossChainSendInfo {
   /**
@@ -81,6 +83,8 @@ export function useCryptoTransfer({
   const [amount, setAmount] = useState("");
   const [selectedChain, setSelectedChain] = useState<SupportedChain | 'stellar' | 'solana'>("base");
   const [memo, setMemo] = useState("");
+  // An outside Solana address with no USDC account: we will not open one, so the send would fail.
+  const [solanaRecipientNeedsAccount, setSolanaRecipientNeedsAccount] = useState(false);
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState<string>("");
   // Cross-chain confirmation: when set, the recipient is on a chain the user has no
@@ -136,6 +140,22 @@ export function useCryptoTransfer({
     }
   }, [senderEmail]);
 
+  useEffect(() => {
+    setSolanaRecipientNeedsAccount(false);
+    const address = recipientAddress.trim();
+    if (selectedChain !== "solana" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      const token = (await getAccessToken().catch(() => null)) ?? undefined;
+      const result = await solanaRecipientCheck(address, token).catch(() => "unknown" as const);
+      if (active) setSolanaRecipientNeedsAccount(result === "needs_account");
+    }, 400);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [recipientAddress, selectedChain, getAccessToken]);
+
   // Query balance for Stellar when selected, otherwise sum EVM balances
   const { data: stellarUsdcBalance = "0.00", isFetching: isFetchingStellarBalance } = useQuery({
     queryKey: ["balance-stellar", stellarWallet?.address],
@@ -171,6 +191,10 @@ export function useCryptoTransfer({
         new PublicKey(recipientAddress);
       } catch {
         toast.error("Invalid Solana recipient address.");
+        return;
+      }
+      if (solanaRecipientNeedsAccount) {
+        toast.error(SOLANA_RECIPIENT_NEEDS_ACCOUNT);
         return;
       }
     } else {
@@ -1014,6 +1038,7 @@ export function useCryptoTransfer({
     isOverBalance,
     isZeroBalance,
     stellarReady,
+    solanaRecipientNeedsAccount,
     handleTransfer,
     twoFaModalOpen,
     setTwoFaModalOpen,
