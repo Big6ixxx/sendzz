@@ -18,11 +18,19 @@ vi.mock('@/lib/supabase/adminClient', () => ({
   },
 }));
 
+const markRefundDeposit = vi.fn();
+vi.mock('./refund-deposits', () => ({
+  REFUNDED_WITHDRAWAL_COLUMNS: '*',
+  normalizeTxHash: (h: string) => h,
+  markRefundDeposit: (...args: unknown[]) => markRefundDeposit(...args),
+}));
+
 const { paycrestRefundHash, recordPaycrestRefund } = await import('./provider-refund');
 
 beforeEach(() => {
   rpc.mockReset().mockResolvedValue({ error: null });
   update.mockClear();
+  markRefundDeposit.mockReset();
   row = null;
 });
 
@@ -46,6 +54,7 @@ describe('recordPaycrestRefund settles the debt', () => {
     row = { id: 'w1', refund_owed_usdc: 10, refund_tx_hash: null };
     expect(await recordPaycrestRefund('ord', '0xrefund')).toEqual({ ok: true });
     expect(rpc).toHaveBeenCalledWith('finalize_withdrawal_refunded', { p_withdrawal_id: 'w1', p_refund_tx_hash: '0xrefund' });
+    expect(markRefundDeposit).toHaveBeenCalledWith(expect.objectContaining({ id: 'w1', refund_tx_hash: '0xrefund' }));
   });
 
   it('names the provider as evidence when no hash is given', async () => {
@@ -58,6 +67,7 @@ describe('recordPaycrestRefund settles the debt', () => {
     row = { id: 'w1', refund_owed_usdc: 10, refund_tx_hash: '0xrefund' };
     await recordPaycrestRefund('ord', '0xrefund');
     expect(rpc).not.toHaveBeenCalledWith('finalize_withdrawal_refunded', expect.anything());
+    expect(markRefundDeposit).toHaveBeenCalledWith(row);
   });
 
   it('settles nothing when nothing was owed', async () => {

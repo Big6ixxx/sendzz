@@ -1,5 +1,6 @@
 import "server-only";
 import { supabaseAdmin } from "@/lib/supabase/adminClient";
+import { markRefundDeposit, normalizeTxHash, REFUNDED_WITHDRAWAL_COLUMNS, type RefundedWithdrawal } from "./refund-deposits";
 
 /**
  * Paycrest refunding a withdrawal settles what we owed for it.
@@ -50,11 +51,15 @@ export async function recordPaycrestRefund(
 
   const { data: w, error: readError } = await supabaseAdmin
     .from("withdrawals")
-    .select("id, refund_owed_usdc, refund_tx_hash")
+    .select(REFUNDED_WITHDRAWAL_COLUMNS)
     .eq("provider_order_id", orderId)
-    .maybeSingle();
+    .maybeSingle<RefundedWithdrawal>();
   if (readError || !w) return { ok: false, error: readError?.message ?? "withdrawal not found" };
-  if (w.refund_tx_hash) return { ok: true };
+  if (w.refund_tx_hash) {
+    // Already settled; a repeat delivery still catches an arrival recorded since.
+    await markRefundDeposit(w);
+    return { ok: true };
+  }
 
   // Nothing left the wallet, so nothing was owed and there is no debt to settle.
   if (w.refund_owed_usdc == null) {
@@ -65,11 +70,16 @@ export async function recordPaycrestRefund(
     return error ? { ok: false, error: error.message } : { ok: true };
   }
 
+  const evidence = refundTxHash ? normalizeTxHash(refundTxHash) : `paycrest-refund:${orderId}`;
   const { error } = await supabaseAdmin.rpc("finalize_withdrawal_refunded", {
     p_withdrawal_id: w.id,
-    p_refund_tx_hash: refundTxHash ?? `paycrest-refund:${orderId}`,
+    p_refund_tx_hash: evidence,
   });
   if (error) return { ok: false, error: error.message };
+
+  // If the chain watchers already recorded the refund as a deposit, mark it. One recorded
+  // later is caught by the reconcile cron.
+  await markRefundDeposit({ ...w, refund_tx_hash: evidence });
 
   console.log(`[Refund] ${orderId}: refunded by Paycrest — settled (${refundTxHash ?? "no hash given"})`);
   return { ok: true };

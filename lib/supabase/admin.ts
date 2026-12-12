@@ -10,6 +10,7 @@ import type {
 import { getAdminSession, requireAdmin } from '@/lib/admin/auth';
 import { diditConsoleSessionUrl } from '@/lib/kyc/didit-client';
 import { refundDestination } from '@/lib/ramp/refund';
+import { markRefundDeposit, normalizeTxHash, REFUNDED_WITHDRAWAL_COLUMNS, type RefundedWithdrawal } from '@/lib/ramp/refund-deposits';
 import {
   isPayable,
   resolvePayoutDestination,
@@ -671,7 +672,7 @@ export async function markRefundPaid(
 ): Promise<{ ok: boolean; reason?: string }> {
   const session = await requireAdmin(accessToken);
 
-  const hash = (refundTxHash || '').trim();
+  const hash = normalizeTxHash(refundTxHash || '');
   if (!hash) return { ok: false, reason: 'Enter the transaction hash of the refund.' };
 
   const { data, error } = await supabaseAdmin.rpc('finalize_withdrawal_refunded', {
@@ -699,6 +700,14 @@ export async function markRefundPaid(
   console.log(
     `[Admin] refund recorded for withdrawal ${withdrawalId} (tx ${hash}) by ${session?.email ?? 'admin'}`,
   );
+
+  // The refund reached the user's wallet like any payment; don't let it stand as a deposit.
+  const { data: refunded } = await supabaseAdmin
+    .from('withdrawals')
+    .select(REFUNDED_WITHDRAWAL_COLUMNS)
+    .eq('id', withdrawalId)
+    .maybeSingle<RefundedWithdrawal>();
+  if (refunded) await markRefundDeposit(refunded);
   return { ok: true };
 }
 

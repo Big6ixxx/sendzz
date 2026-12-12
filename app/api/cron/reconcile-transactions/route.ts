@@ -293,6 +293,16 @@ export async function GET(req: Request) {
   const { reconcilePendingSends } = await import('@/lib/supabase/pendingSends');
   const sends = await reconcilePendingSends();
 
+  // ── Refunds recorded as deposits ────────────────────────────────────────────
+  //
+  // A refund that reached the wallet after its withdrawal was settled was recorded by the chain
+  // watchers as a deposit. Marks it so it is not counted as money in. See lib/ramp/refund-deposits.
+  const { markRecentRefundDeposits } = await import('@/lib/ramp/refund-deposits');
+  const refundDepositsMarked = await markRecentRefundDeposits().catch((e) => {
+    console.error('[Reconcile] refund deposit check failed:', e);
+    return 0;
+  });
+
   // ── Housekeeping: drop sessions that have been dead for a month ────────────
   //
   // A new row per sign-in, never deleted, is a table that only grows. Removes nothing that is
@@ -406,6 +416,7 @@ export async function GET(req: Request) {
     solanaBackfilled,
     smartAccountsBackfilled,
     rentSettled,
+    refundDepositsMarked,
     refundsOutstanding: { count: owed?.length ?? 0, totalUsdc: owedTotal },
     stranded: stranded?.length ?? 0,
   });

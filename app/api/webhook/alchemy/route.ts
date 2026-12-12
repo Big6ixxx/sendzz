@@ -224,12 +224,13 @@ export async function POST(req: Request) {
 
     // ── Drop anything already on the ledger under another name ────────────────
     //
-    // An incoming USDC transfer is not automatically a deposit. Three things arrive looking
-    // exactly like one, and all three are already recorded under a truer name:
+    // An incoming USDC transfer is not automatically a deposit. Four things arrive looking
+    // exactly like one, and all four are already recorded under a truer name:
     //
     //   a Sendzz-to-Sendzz send   → a transfer
     //   a CCTP delivery           → a bridge
     //   a fiat on-ramp settling   → a deposit the user made in their own currency
+    //   a withdrawal refunded     → the withdrawal, now reversed
     //
     // The last one matters most for what the user is told. Someone who paid in naira did not
     // make an on-chain deposit; the provider merely settled it on chain. Recording that second
@@ -240,7 +241,7 @@ export async function POST(req: Request) {
     // up as a transfer AND a deposit. The `deposits` unique index does not help: it stops a
     // duplicate row for the same (user, hash), and a fiat row carries a different provider.
     const hashes = rows.map((r) => r.tx_hash);
-    const [{ data: received }, { data: receivedLegs }, { data: minted }, { data: ramped }] = await Promise.all([
+    const [{ data: received }, { data: receivedLegs }, { data: minted }, { data: ramped }, { data: refunds }] = await Promise.all([
       supabaseAdmin
         .from('transfers')
         .select('tx_hash, recipient_id')
@@ -262,6 +263,10 @@ export async function POST(req: Request) {
         .select('tx_hash, user_id')
         .in('tx_hash', hashes)
         .neq('provider', 'onchain'),
+      supabaseAdmin
+        .from('withdrawals')
+        .select('refund_tx_hash, user_id')
+        .in('refund_tx_hash', hashes),
     ]);
 
     const alreadyLedgered = new Set<string>();
@@ -279,13 +284,16 @@ export async function POST(req: Request) {
     for (const d of ramped ?? []) {
       if (d.tx_hash && d.user_id) alreadyLedgered.add(`${d.user_id}:${d.tx_hash.toLowerCase()}`);
     }
+    for (const w of refunds ?? []) {
+      if (w.refund_tx_hash && w.user_id) alreadyLedgered.add(`${w.user_id}:${w.refund_tx_hash.toLowerCase()}`);
+    }
 
     const fresh = rows.filter((r) => !alreadyLedgered.has(`${r.user_id}:${r.tx_hash}`));
     const skipped = rows.length - fresh.length;
     if (skipped > 0) {
       console.log(
-        `${tag} ${chain}: ${skipped} arrival(s) already recorded as a transfer, bridge or ` +
-          `fiat deposit — not credited again`,
+        `${tag} ${chain}: ${skipped} arrival(s) already recorded as a transfer, bridge, ` +
+          `fiat deposit or refund — not credited again`,
       );
     }
     if (fresh.length === 0) return NextResponse.json({ ok: true, credited: 0 });

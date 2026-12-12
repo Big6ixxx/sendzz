@@ -112,7 +112,7 @@ async function knownHashes(userId: string, candidates: string[]): Promise<Set<st
 
   for (let i = 0; i < forms.length; i += KNOWN_LOOKUP_CHUNK) {
     const chunk = forms.slice(i, i + KNOWN_LOOKUP_CHUNK);
-    const [{ data: deps }, { data: recv }, { data: recvByEmail }, { data: bridges }] = await Promise.all([
+    const [{ data: deps }, { data: recv }, { data: recvByEmail }, { data: bridges }, { data: refunds }] = await Promise.all([
       supabaseAdmin.from('deposits').select('tx_hash').eq('user_id', userId).in('tx_hash', chunk),
       supabaseAdmin.from('transfers').select('tx_hash').eq('recipient_id', userId).in('tx_hash', chunk),
       // A transfer sent to someone before they signed up has no `recipient_id` until they claim
@@ -122,6 +122,8 @@ async function knownHashes(userId: string, candidates: string[]): Promise<Set<st
         ? supabaseAdmin.from('transfers').select('tx_hash').eq('recipient_email', email).in('tx_hash', chunk)
         : Promise.resolve({ data: [] as { tx_hash: string | null }[] }),
       supabaseAdmin.from('bridge_transactions').select('mint_tx_hash').eq('user_id', userId).in('mint_tx_hash', chunk),
+      // A failed withdrawal's refund coming back to the wallet: money returned, not deposited.
+      supabaseAdmin.from('withdrawals').select('refund_tx_hash').eq('user_id', userId).in('refund_tx_hash', chunk),
     ]);
     // A send paid from several networks is one transfer row, but every network's transaction
     // lands here as its own arrival; only the first is the row's `tx_hash`. The rest are on
@@ -140,6 +142,7 @@ async function knownHashes(userId: string, candidates: string[]): Promise<Set<st
     for (const r of deps ?? []) if (r.tx_hash) known.add(r.tx_hash.toLowerCase());
     for (const r of [...(recv ?? []), ...(recvByEmail ?? [])]) if (r.tx_hash) known.add(r.tx_hash.toLowerCase());
     for (const r of bridges ?? []) if (r.mint_tx_hash) known.add(r.mint_tx_hash.toLowerCase());
+    for (const r of refunds ?? []) if (r.refund_tx_hash) known.add(r.refund_tx_hash.toLowerCase());
   }
   return known;
 }

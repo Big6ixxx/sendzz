@@ -842,6 +842,7 @@ export interface Database {
           provider_metadata?: Json;
           platform_fee_usdc?: number | null;
           corridor_fee_usdc?: number | null;
+          refund_tx_hash?: string | null;
           created_at?: string;
           updated_at?: string;
         };

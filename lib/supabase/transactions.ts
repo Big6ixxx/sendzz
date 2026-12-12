@@ -4,6 +4,7 @@ import { Database } from "@/types/database";
 import { redactEmail } from "@/lib/log";
 import { supabaseAdmin } from "./adminClient";
 import { clearDuplicateDeposit } from "./deposit-dedup";
+import { isRefundDeposit } from "@/lib/ramp/refund-deposits";
 import { fetchAttestation, isEvmUsdcChain, type SupportedChain } from "@/lib/circle/gateway";
 import { fetchSolanaAttestation } from "@/lib/circle/solana-gateway";
 import { fetchStellarAttestation } from "@/lib/circle/stellar-gateway";
@@ -1841,6 +1842,9 @@ export async function getUserActivities(accessToken?: string) {
         .eq("user_id", internalId),
     ]);
 
+    // Set when polling settles a refund below, which may mark one of `deposits` as that refund.
+    let refundSettled = false;
+
     // Check for any pending bridges and update them if they're actually complete.
     // IMPORTANT: Only call updateBridgeStatus (which fires notifications) when Circle's
     // relayer has already minted (mintTxHash present). For EVM→EVM bridges without
@@ -2009,7 +2013,10 @@ export async function getUserActivities(accessToken?: string) {
             } else if (statusLower === "refunded" && provider === "paycrest") {
               const { recordPaycrestRefund } = await import("@/lib/ramp/provider-refund");
               const refund = await recordPaycrestRefund(w.provider_order_id!, null);
-              if (refund.ok) w.status = "reversed";
+              if (refund.ok) {
+                w.status = "reversed";
+                refundSettled = true;
+              }
               else console.error("[Supabase] recordPaycrestRefund failed (polling):", refund.error);
             } else if (
               statusLower &&
@@ -2084,7 +2091,11 @@ export async function getUserActivities(accessToken?: string) {
     return {
       sent: (sent || []).map(mapTransfer),
       received: (received || []).map(mapTransfer),
-      deposits: deposits || [],
+      // A refund that came back to the wallet is shown on its withdrawal, not again as a deposit.
+      deposits: (refundSettled
+        ? (await supabaseAdmin.from("deposits").select("*").eq("user_id", internalId)).data
+        : deposits
+      )?.filter((d) => !isRefundDeposit(d)) ?? [],
       withdrawals: withdrawals || [],
       bridges: bridges || [],
     };
