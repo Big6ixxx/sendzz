@@ -1,4 +1,4 @@
-import { verifyBrailsSignature } from '@/lib/brails/client';
+import { isStablecoinDeposit, verifyBrailsSignature } from '@/lib/brails/client';
 import { onBrailsDeposit, onBrailsPayout, type BrailsEventData } from '@/lib/ramp/brails-payout';
 import { supabaseAdmin } from '@/lib/supabase/adminClient';
 import type { Json } from '@/types/database';
@@ -51,10 +51,10 @@ export async function POST(req: Request) {
 
   try {
     let outcome: Awaited<ReturnType<typeof onBrailsDeposit>> | null = null;
-    // Case-insensitive: webhooks send `deposit_usd`, the transactions API `DEPOSIT_USD`.
-    if (type === 'collection.deposit.success' && data.action?.toLowerCase() === 'deposit_usd') {
-      // A stablecoin deposit (credited to our USD wallet). Fiat collections share the event
-      // name with a `deposit_<currency>` action and are not ours to handle here.
+    if (type === 'collection.deposit.success' && isStablecoinDeposit(data.action)) {
+      // USDC reached one of our addresses. Fiat collections share the event name with a
+      // `deposit_<currency>` action and are not ours; a fiat USD one is `deposit_usd` too, and
+      // onBrailsDeposit drops it for having no on-chain hash on Brails' own record.
       outcome = await onBrailsDeposit(data);
     } else if (type === 'payout.transfer.success') {
       outcome = await onBrailsPayout(data, true);

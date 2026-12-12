@@ -369,13 +369,8 @@ const OFFRAMP_BLOCKED: Record<string, RampProviderName[]> = {
 /**
  * Providers taking no new withdrawals at all, in any currency. Orders already placed with them
  * still finish through their webhooks.
- *
- * Brails, since 2026-12-02: from 30 November its deposits stay USDC (`deposit_usdc`) instead of
- * arriving as USD (`deposit_usd`), so the webhook no longer starts the payout and every Brails
- * withdrawal waited for a manual payout. Paused until Brails says how payouts are to be funded
- * now; to restore, empty this set (and accept `deposit_usdc` in app/api/webhook/brails).
  */
-const OFFRAMP_PAUSED = new Set<RampProviderName>(["brails"]);
+const OFFRAMP_PAUSED = new Set<RampProviderName>([]);
 
 /** Paused for withdrawals: none of its quotes, fees, banks or countries are asked for. */
 export function isOffRampPaused(name: string): boolean {

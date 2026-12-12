@@ -13,7 +13,11 @@ const db = vi.hoisted(() => ({
   rpcError: null as null | { message: string },
   updateError: null as null | { message: string },
   rpcCalls: [] as string[],
+  alertKeys: new Set<string>(),
+  rpcArgs: [] as Record<string, unknown>[],
 }));
+const alerts = vi.hoisted(() => ({ send: vi.fn(async (_a: Record<string, unknown>) => true) }));
+vi.mock('@/lib/email/admin-alerts', () => ({ sendUncreditedDepositAlert: alerts.send }));
 
 const valueAt = (row: Row, path: string) => {
   const m = path.match(/^provider_metadata->brails->>(\w+)$/);
@@ -26,6 +30,18 @@ const valueAt = (row: Row, path: string) => {
 vi.mock('server-only', () => ({}));
 vi.mock('@/lib/supabase/adminClient', () => {
   const query = (table: string) => {
+    if (table === 'ops_alert_log') {
+      // Just enough of the alert log: claim a key once, and give it back.
+      return {
+        upsert: (row: { key: string }) => {
+          const fresh = !db.alertKeys.has(row.key);
+          db.alertKeys.add(row.key);
+          const done = { data: fresh ? [{ key: row.key }] : [], error: null };
+          return { select: async () => done, then: (ok: (v: unknown) => unknown) => Promise.resolve(done).then(ok) };
+        },
+        delete: () => ({ eq: async (_k: string, key: string) => (db.alertKeys.delete(key), { error: null }) }),
+      };
+    }
     const filters: ((r: Row) => boolean)[] = [];
     let patch: Row | null = null;
     const rows = () => (table === 'users' ? [{ id: 'u1', email: 'user@example.com' }] : db.rows).filter((r) => filters.every((f) => f(r)));
@@ -62,8 +78,9 @@ vi.mock('@/lib/supabase/adminClient', () => {
   return {
     supabaseAdmin: {
       from: query,
-      rpc: async (name: string) => {
+      rpc: async (name: string, args: Record<string, unknown>) => {
         db.rpcCalls.push(name);
+        db.rpcArgs.push(args);
         return { error: db.rpcError };
       },
     },
@@ -78,6 +95,8 @@ const brails = vi.hoisted(() => ({
   sendPayout: vi.fn(),
   findPayoutByReference: vi.fn(),
   findDepositByHash: vi.fn(),
+  initializeSwap: vi.fn(),
+  finalizeSwap: vi.fn(),
 }));
 vi.mock('@/lib/brails/client', () => ({ getBrailsClient: () => brails }));
 const vault = vi.hoisted(() => ({ readable: true }));
@@ -115,12 +134,17 @@ beforeEach(() => {
   db.rpcError = null;
   db.updateError = null;
   db.rpcCalls = [];
+  db.alertKeys = new Set();
+  db.rpcArgs = [];
+  alerts.send.mockResolvedValue(true);
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(console, 'log').mockImplementation(() => {});
-  brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase() });
+  brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USDC' });
   brails.createBeneficiary.mockResolvedValue({ id: 'b1' });
   brails.getPayoutRate.mockResolvedValue({ sellRate: 1380 });
   brails.createPayoutQuote.mockResolvedValue({ quoteId: 'q1', sourceAmount: 100, targetAmount: 138000, rate: 1380, fee: 0, expiresAt: '' });
+  brails.initializeSwap.mockResolvedValue({ id: 'sq1' });
+  brails.finalizeSwap.mockResolvedValue({ id: 'sq1' });
   brails.sendPayout.mockResolvedValue({ id: 'p1', reference: 'brails_1', status: 'pending' });
 });
 
@@ -196,7 +220,7 @@ describe('onBrailsDeposit', () => {
 
   it('fails the withdrawal and records the debt when far less arrived than expected', async () => {
     seed();
-    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '0.5', chain: 'base', address: DEPOSIT_ADDRESS });
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '0.5', chain: 'base', address: DEPOSIT_ADDRESS, action: 'DEPOSIT_USDC' });
     await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
     expect(db.rpcCalls).toEqual(['finalize_withdrawal_failed']);
     expect(meta().payoutId).toBe('rejected');
@@ -206,7 +230,7 @@ describe('onBrailsDeposit', () => {
   it("never pays out a deposit that arrived at someone else's address", async () => {
     // A public hash attached to the wrong order: the money did not go where that order's did.
     seed();
-    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: '0xsomeoneelse' });
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: '0xsomeoneelse', action: 'DEPOSIT_USDC' });
     await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: false, retry: false });
     expect(brails.createBeneficiary).not.toHaveBeenCalled();
     expect(meta().payoutId).toBeUndefined();
@@ -223,10 +247,284 @@ describe('onBrailsDeposit', () => {
 
   it('refunds a payout refused at the call when none exists', async () => {
     seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USD' });
+    brails.sendPayout.mockRejectedValue(Object.assign(new Error('invalid account number'), { status: 422 }));
+    brails.findPayoutByReference.mockResolvedValue(null);
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(db.rpcCalls).toEqual(['finalize_withdrawal_failed']);
+  });
+
+  it('swaps the USDC that arrived into USD before quoting the payout', async () => {
+    seed();
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(brails.initializeSwap).toHaveBeenCalledWith({ cents: 100, reference: 'brails_1-swap' });
+    expect(brails.finalizeSwap).toHaveBeenCalledWith('sq1');
+    expect(brails.finalizeSwap.mock.invocationCallOrder[0]).toBeLessThan(brails.createPayoutQuote.mock.invocationCallOrder[0]);
+    expect(meta()).toMatchObject({ swapQuoteId: 'sq1', swappedUsd: 1, payoutId: 'p1' });
+  });
+
+  it('never swaps twice for a withdrawal already swapped', async () => {
+    seed({ swappedUsd: 1 });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(brails.finalizeSwap).not.toHaveBeenCalled();
+  });
+
+  it('parks, never fails, a swap Brails refused', async () => {
+    seed();
+    brails.initializeSwap.mockRejectedValue(Object.assign(new Error('insufficient USDC balance'), { status: 422 }));
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(db.rpcCalls).toEqual([]);
+    expect(brails.sendPayout).not.toHaveBeenCalled();
+    expect(meta().parked).toMatch(/insufficient USDC balance/);
+    expect(meta().payoutId).toBeUndefined();
+    // Parked rows stay put: a redelivery does nothing.
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true, note: expect.stringMatching(/^parked/) });
+    expect(brails.initializeSwap).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails a swapped payout the provider refuses, as before, leaving the refund to an admin', async () => {
+    seed();
+    brails.sendPayout.mockRejectedValue(Object.assign(new Error('invalid account number'), { status: 422 }));
+    brails.findPayoutByReference.mockResolvedValue(null);
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(db.rpcCalls).toEqual(['finalize_withdrawal_failed']);
+    expect(meta()).toMatchObject({ swappedUsd: 1, payoutId: 'rejected' });
+    expect(db.rpcArgs.at(-1)).toMatchObject({ p_reason: expect.stringMatching(/already swapped to 1 USD/) });
+  });
+
+  it('holds a deposit that does not say whether it is USDC or USD', async () => {
+    seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase() });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta().parked).toMatch(/USDC or USD/);
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(brails.sendPayout).not.toHaveBeenCalled();
+  });
+
+  it('parks, rather than retrying for ever, a swap that gave well under the withdrawal', async () => {
+    seed();
+    brails.finalizeSwap.mockResolvedValue({ id: 'sq1', targetAmount: 96 });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta()).toMatchObject({ swappedUsd: 0.96, parked: expect.stringMatching(/needs review/) });
+    expect(meta().payoutId).toBeUndefined();
+    expect(brails.sendPayout).not.toHaveBeenCalled();
+  });
+
+  it('holds a swapped payout refused for balance, then parks it if it never clears', async () => {
+    seed();
+    brails.sendPayout.mockRejectedValue(Object.assign(new Error('insufficient balance'), { status: 422 }));
+    brails.findPayoutByReference.mockResolvedValue(null);
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: false, retry: false });
+    expect(meta()).toMatchObject({ payoutId: 'retrying', swapHolds: 1 });
+    for (let i = 0; i < 6; i++) {
+      meta().retryAt = new Date(Date.now() - 1000).toISOString();
+      await reconcileBrailsPayouts();
+    }
+    expect(db.rpcCalls).toEqual([]);
+    expect(meta().parked).toMatch(/after 6 tries/);
+    expect(meta().payoutId).toBeUndefined();
+  });
+
+  it('reads the major amount when the minor one is in another unit', async () => {
+    seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', centAmount: '1000000', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USDC' });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta().receivedUsd).toBe(1);
+    expect(brails.initializeSwap).toHaveBeenCalledWith({ cents: 100, reference: 'brails_1-swap' });
+  });
+
+  it('does not swap a deposit Brails already credited as USD', async () => {
+    seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USD' });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(meta()).toMatchObject({ depositAction: 'deposit_usd', payoutId: 'p1' });
+  });
+
+  it('finalizes the quote it already has, and takes "already finalized" as done', async () => {
+    seed({ depositAction: 'deposit_usdc', swapQuoteId: 'sq0' });
+    brails.finalizeSwap.mockRejectedValue(Object.assign(new Error('Quote already finalized'), { status: 400 }));
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(meta()).toMatchObject({ swappedUsd: 1, payoutId: 'p1' });
+  });
+
+  it('never swaps again when finalizing its earlier quote had no clear answer', async () => {
+    seed({ depositAction: 'deposit_usdc', swapQuoteId: 'sq0' });
+    brails.finalizeSwap.mockRejectedValue(Object.assign(new Error('Service unavailable'), { status: 503 }));
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: false, retry: false });
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(brails.sendPayout).not.toHaveBeenCalled();
+    expect(db.rpcCalls).toEqual([]);
+    // Brails was only unavailable: held, not flagged.
+    expect(meta().payoutId).toBe('retrying');
+    expect(meta().needsReview).toBeUndefined();
+  });
+
+  it('holds for review, rather than swapping again, a quote Brails no longer knows', async () => {
+    seed({ depositAction: 'deposit_usdc', swapQuoteId: 'sq0' });
+    brails.finalizeSwap.mockRejectedValue(Object.assign(new Error('Quote not found'), { status: 404 }));
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(meta().parked).toMatch(/check on Brails whether it settled/);
+  });
+
+  it('parks, never swaps again, when the earlier quote is refused as expired', async () => {
+    // A finalize that went through unanswered can come back "expired" on the retry.
+    seed({ depositAction: 'deposit_usdc', swapQuoteId: 'sq0', swapTries: 1 });
+    brails.finalizeSwap.mockRejectedValueOnce(Object.assign(new Error('Quote has expired'), { status: 400 }));
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(meta().parked).toMatch(/sq0 refused \(Quote has expired\)/);
+  });
+
+  it('pays a swap within 1% of the withdrawal, and parks one further under', async () => {
+    seed();
+    brails.finalizeSwap.mockResolvedValue({ id: 'sq1', targetAmount: 99 });
+    brails.createPayoutQuote.mockResolvedValue({ quoteId: 'q1', sourceAmount: 99, targetAmount: 136620, rate: 1380, fee: 0, expiresAt: '' });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta()).toMatchObject({ swappedUsd: 0.99, payoutId: 'p1' });
+
+    seed();
+    brails.finalizeSwap.mockResolvedValue({ id: 'sq1', targetAmount: 98 });
+    await onBrailsDeposit({ id: 'd1' });
+    expect(meta()).toMatchObject({ swappedUsd: 0.98, parked: expect.stringMatching(/needs review/) });
+    expect(meta().swapStated).toBeUndefined();
+  });
+
+  it('gives the wait for a swap credit its own six holds, whatever the swap itself used', async () => {
+    seed();
+    brails.sendPayout.mockRejectedValue(Object.assign(new Error('insufficient balance'), { status: 422 }));
+    brails.findPayoutByReference.mockResolvedValue(null);
+    Object.assign(meta(), { swapHolds: 5 });
+    await onBrailsDeposit({ id: 'd1' });
+    expect(meta()).toMatchObject({ payoutId: 'retrying', swapHolds: 1 });
+  });
+
+  it('emails the admins once when it parks, and puts it on the stuck list', async () => {
+    seed();
+    brails.initializeSwap.mockRejectedValue(Object.assign(new Error('Bad request'), { status: 400 }));
+    await onBrailsDeposit({ id: 'd1' });
+    expect(alerts.send).toHaveBeenCalledTimes(1);
+    expect(alerts.send.mock.calls[0][0]).toMatchObject({ orderId: 'brails_1', finding: 'parked', reason: expect.stringMatching(/Bad request/) });
+    expect(meta().uncreditedFinding).toBe('parked');
+    expect(db.alertKeys).toEqual(new Set(['brails-parked:w1', 'brails-uncredited:w1']));
+  });
+
+  it('emails about a parked withdrawal even when an earlier uncredited alert went out', async () => {
+    seed({ uncreditedFinding: 'not_on_ledger' });
+    db.alertKeys.add('brails-uncredited:w1');
+    brails.initializeSwap.mockRejectedValue(Object.assign(new Error('Bad request'), { status: 400 }));
+    await onBrailsDeposit({ id: 'd1' });
+    expect(alerts.send).toHaveBeenCalledTimes(1);
+    // The old finding would have let an admin fail it as owing nothing.
+    expect(meta().uncreditedFinding).toBe('parked');
+  });
+
+  it('holds, rather than parks, a swap our own key or IP was refused for', async () => {
+    seed();
+    brails.initializeSwap.mockRejectedValue(Object.assign(new Error('No whitelisted IP'), { status: 403 }));
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: false, retry: false });
+    expect(meta()).toMatchObject({ payoutId: 'retrying', needsReview: true });
+    expect(meta().parked).toBeUndefined();
+  });
+
+  it('reads an overpaid minor-only USDC deposit rather than parking it', async () => {
+    seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, centAmount: '200', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USDC' });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta().receivedUsd).toBe(2);
+    expect(meta().parked).toBeUndefined();
+  });
+
+  it('holds, without paying, a swap that states an amount it cannot have given, and keeps holding it', async () => {
+    seed();
+    brails.finalizeSwap.mockResolvedValue({ id: 'sq1', targetAmount: 40 });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta()).toMatchObject({ swapStated: '40', parked: expect.stringMatching(/stated 40/) });
+    // Redelivered: parked, so nothing runs again and "already finalized" is never read as 1:1.
+    brails.finalizeSwap.mockRejectedValue(Object.assign(new Error('Quote already finalized'), { status: 400 }));
+    await onBrailsDeposit({ id: 'd1' });
+    await reconcileBrailsPayouts();
+    expect(brails.sendPayout).not.toHaveBeenCalled();
+    expect(db.rpcCalls).toEqual([]);
+  });
+
+  it('never reads a refusal that mentions "processed" as a finished swap', async () => {
+    seed({ depositAction: 'deposit_usdc', swapQuoteId: 'sq0', swapTries: 1 });
+    brails.finalizeSwap.mockRejectedValueOnce(Object.assign(new Error('Quote expired and cannot be processed'), { status: 400 }));
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta().swappedUsd).toBeUndefined();
+    expect(meta().parked).toBeDefined();
+    expect(brails.sendPayout).not.toHaveBeenCalled();
+  });
+
+  it('gives the next swap its own reference when the quote call timed out', async () => {
+    seed();
+    brails.initializeSwap.mockRejectedValueOnce(Object.assign(new Error('timed out'), { name: 'TimeoutError' }));
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: false, retry: false });
+    expect(meta()).toMatchObject({ swapTries: 1, payoutId: 'retrying' });
+    meta().retryAt = new Date(Date.now() - 1000).toISOString();
+    await reconcileBrailsPayouts();
+    expect(meta().payoutId).toBe('p1');
+    expect(brails.initializeSwap).toHaveBeenLastCalledWith({ cents: 100, reference: 'brails_1-swap-1' });
+  });
+
+  it('swaps the corridor fee the user sent on top, so the recipient is not short', async () => {
+    seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1.02', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USDC' });
+    brails.createPayoutQuote.mockResolvedValue({ quoteId: 'q1', sourceAmount: 100, targetAmount: 138000, rate: 1380, fee: 2, expiresAt: '' });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(brails.initializeSwap).toHaveBeenCalledWith({ cents: 102, reference: 'brails_1-swap' });
+    expect(brails.createPayoutQuote).toHaveBeenCalledTimes(1);
+    expect(meta()).toMatchObject({ payoutId: 'p1', targetMinor: 138000 });
+  });
+
+  it('holds a USDC deposit whose only amount is in a unit it cannot tell', async () => {
+    seed();
+    db.rows[0].amount_usdc = 100;
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, centAmount: '1000000', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USDC' });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta().parked).toMatch(/cannot be read as an amount/);
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(brails.sendPayout).not.toHaveBeenCalled();
+  });
+
+  it('reads a minor-only USDC amount in the unit that fits the withdrawal', async () => {
+    seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, centAmount: '1000000', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USDC' });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta().receivedUsd).toBe(1);
+  });
+
+  it('still refunds a USD-funded payout refused for balance, where no swap is pending', async () => {
+    seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USD' });
     brails.sendPayout.mockRejectedValue(Object.assign(new Error('insufficient balance'), { status: 422 }));
     brails.findPayoutByReference.mockResolvedValue(null);
     await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
     expect(db.rpcCalls).toEqual(['finalize_withdrawal_failed']);
+  });
+
+  it('still refunds an amount refused as insufficient for the corridor', async () => {
+    seed();
+    brails.getTransaction.mockResolvedValue({ id: 'd1', status: 'success', hash: HASH, amount: '1', chain: 'base', address: DEPOSIT_ADDRESS.toLowerCase(), action: 'DEPOSIT_USD' });
+    brails.sendPayout.mockRejectedValue(Object.assign(new Error('Amount insufficient for this corridor'), { status: 422 }));
+    brails.findPayoutByReference.mockResolvedValue(null);
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(db.rpcCalls).toEqual(['finalize_withdrawal_failed']);
+  });
+
+  it('pays no more USD than the swap gave', async () => {
+    seed();
+    brails.finalizeSwap.mockResolvedValue({ id: 'sq1', targetAmount: 99 });
+    brails.createPayoutQuote
+      .mockResolvedValueOnce({ quoteId: 'q1', sourceAmount: 100, targetAmount: 138000, rate: 1380, fee: 0, expiresAt: '' })
+      .mockResolvedValueOnce({ quoteId: 'q2', sourceAmount: 99, targetAmount: 136620, rate: 1380, fee: 0, expiresAt: '' });
+    await expect(onBrailsDeposit({ id: 'd1' })).resolves.toMatchObject({ ok: true });
+    expect(meta()).toMatchObject({ swappedUsd: 0.99, payoutId: 'p1', quoteId: 'q2' });
+    expect(db.rpcCalls).toEqual([]);
   });
 
   it('retries, rather than refunds, a payout refused because Brails was not ready yet', async () => {
@@ -290,7 +588,24 @@ describe('onBrailsPayout', () => {
 describe('reconcileBrailsPayouts', () => {
   const due = (extra: Row = {}) => ({
     payoutId: 'retrying', payoutAttempts: 1, retryAt: new Date(Date.now() - 1000).toISOString(),
-    receivedUsd: 1, beneficiaryId: 'b-saved', corridorDownAt: new Date().toISOString(), ...extra,
+    receivedUsd: 1, beneficiaryId: 'b-saved', corridorDownAt: new Date().toISOString(),
+    depositId: 'd0', depositAction: 'deposit_usd', ...extra,
+  });
+
+  it('asks Brails what a claim from before the swap was funded with, and pays a USD one unswapped', async () => {
+    seed(due({ depositAction: undefined }));
+    brails.getTransaction.mockResolvedValue({ id: 'd0', status: 'success', action: 'DEPOSIT_USD' });
+    await reconcileBrailsPayouts();
+    expect(brails.getTransaction).toHaveBeenCalledWith('d0');
+    expect(brails.initializeSwap).not.toHaveBeenCalled();
+    expect(meta()).toMatchObject({ depositAction: 'deposit_usd', payoutId: 'p1' });
+  });
+
+  it('accepts a swap that credits a touch more than was sent', async () => {
+    seed(due({ depositAction: 'deposit_usdc' }));
+    brails.finalizeSwap.mockResolvedValue({ id: 'sq1', targetAmount: '1.01' });
+    await reconcileBrailsPayouts();
+    expect(meta()).toMatchObject({ swappedUsd: 1.01, payoutId: 'p1' });
   });
 
   it('retries a due payout with the saved beneficiary and clears the corridor flag', async () => {
@@ -306,6 +621,15 @@ describe('reconcileBrailsPayouts', () => {
     seed(due({ retryAt: new Date(Date.now() + 60_000).toISOString() }));
     await expect(reconcileBrailsPayouts()).resolves.toMatchObject({ retried: 0 });
     expect(brails.sendPayout).not.toHaveBeenCalled();
+  });
+
+  it('parks a retry whose swap is refused, using up no attempt and failing nothing', async () => {
+    seed(due({ depositAction: 'deposit_usdc', payoutAttempts: 3 }));
+    brails.initializeSwap.mockRejectedValue(Object.assign(new Error('Bad request'), { status: 400 }));
+    await reconcileBrailsPayouts();
+    expect(db.rpcCalls).toEqual([]);
+    expect(brails.sendPayout).not.toHaveBeenCalled();
+    expect(meta()).toMatchObject({ payoutAttempts: 3, parked: expect.stringMatching(/Bad request/) });
   });
 
   it('refunds once every attempt has failed and Brails has no payout', async () => {
@@ -417,7 +741,7 @@ describe('reconcileBrailsPayouts', () => {
   });
 
   it('retries a claim whose process stopped mid-call', async () => {
-    seed({ payoutId: 'starting', payoutStartedAt: new Date(Date.now() - 11 * 60_000).toISOString(), receivedUsd: 1, beneficiaryId: 'b-saved' });
+    seed({ payoutId: 'starting', payoutStartedAt: new Date(Date.now() - 11 * 60_000).toISOString(), receivedUsd: 1, beneficiaryId: 'b-saved', depositId: 'd0', depositAction: 'deposit_usd' });
     await expect(reconcileBrailsPayouts()).resolves.toMatchObject({ retried: 1 });
     expect(meta().payoutId).toBe('p1');
   });

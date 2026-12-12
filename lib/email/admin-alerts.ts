@@ -638,7 +638,8 @@ export type UncreditedFinding =
   | "not_on_ledger"
   | "credited"
   | "settling"
-  | "unchecked";
+  | "unchecked"
+  | "parked";
 
 export interface UncreditedDepositAlert {
   orderId: string;
@@ -651,6 +652,8 @@ export interface UncreditedDepositAlert {
   expectedMemo: string | null;
   memoOnLedger: string | null;
   finding: UncreditedFinding;
+  /** Why the payout was stopped, for a `parked` one. */
+  reason?: string | null;
   createdAt: string;
 }
 
@@ -669,6 +672,8 @@ const UNCREDITED_VERDICT: Record<UncreditedFinding, string> = {
     "Brails has received this deposit but has not settled it after six hours. Send Brails the hash and ask why.",
   unchecked:
     "Brails has not credited this deposit. Check the payment on the explorer and send Brails the hash.",
+  parked:
+    "Brails credited this deposit, but its payout was stopped for review (reason below) and will not continue on its own. Check Brails, then mark it paid or failed from the admin refunds page.",
 };
 
 /**
@@ -692,6 +697,7 @@ export async function sendUncreditedDepositAlert(alert: UncreditedDepositAlert):
     const amount = `${alert.amountUsdc.toFixed(2)} USDC`;
     const rows: [string, string][] = [
       ["Order", alert.orderId],
+      ...(alert.reason ? ([["Reason", alert.reason]] as [string, string][]) : []),
       ["User", alert.userEmail ?? "unknown"],
       ["Amount", amount],
       ["Payout", alert.fiatCurrency ?? "?"],

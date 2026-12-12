@@ -484,6 +484,7 @@ const FINDING_TEXT: Record<string, string> = {
   no_memo: 'It reached the provider with no memo, so the provider cannot match it to this order.',
   not_on_ledger: 'The transfer is not on the ledger: the USDC never left the user\'s wallet. Failing it owes nothing.',
   unchecked: 'Sent to the provider\'s deposit address; the provider never credited it.',
+  parked: 'The provider credited the deposit, but its payout was stopped for review. The alert email says why; check the provider, then settle it here.',
 };
 
 function StuckCard({

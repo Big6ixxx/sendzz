@@ -16,7 +16,7 @@ import 'server-only';
  * Server-only rather than in lib/actions: an export there is a public endpoint, and these move
  * money without a user session.
  */
-import { getBrailsClient, type BrailsQuote, type BrailsTransaction } from '@/lib/brails/client';
+import { getBrailsClient, type BrailsQuote, type BrailsSwapQuote, type BrailsTransaction } from '@/lib/brails/client';
 import { openBeneficiary } from '@/lib/ramp/beneficiary-vault';
 import {
   brailsNeedsPhoneField,
@@ -26,6 +26,7 @@ import {
   parseBrailsInstitution,
 } from '@/lib/ramp/providers/brails';
 import { brailsSenderFor } from '@/lib/ramp/brails-sender';
+import { STUCK_ALERT_PREFIX } from '@/lib/ramp/stuck-withdrawals';
 import { ledgerTransaction } from '@/lib/stellar/privy-wallet';
 import { supabaseAdmin } from '@/lib/supabase/adminClient';
 import { triggerWithdrawalNotifications } from '@/lib/supabase/transactions';
@@ -37,6 +38,8 @@ import type { UncreditedFinding } from '@/lib/email/admin-alerts';
 
 export interface BrailsEventData {
   id?: string;
+  /** `deposit_usdc` or, before 30 November 2026, `deposit_usd`. */
+  action?: string;
   hash?: string;
   status?: string;
   reference?: string;
@@ -44,12 +47,26 @@ export interface BrailsEventData {
 
 type Outcome = { ok: true; note: string } | { ok: false; note: string; retry: boolean };
 
-/** USD actually received, in major units. Prefers the minor-unit field when Brails sends it. */
-function usdOf(tx: BrailsTransaction): number | null {
-  const cents = Number(tx.centAmount);
-  if (Number.isFinite(cents) && cents > 0) return cents / 100;
+/**
+ * What a deposit brought in, in major units, or null when it cannot be told.
+ *
+ * The minor field (`centAmount`) is cents on a USD deposit. Its unit on a USDC deposit is not
+ * documented: cents and 6-decimal micro-units differ ten-thousandfold. So when the major
+ * `amount` is there it settles which, and without it the reading within a hundredfold of what
+ * the withdrawal expected is believed.
+ */
+function depositAmount(tx: BrailsTransaction, action: string, expected: number): number | null {
   const amount = Number(tx.amount);
-  return Number.isFinite(amount) && amount > 0 ? amount : null;
+  const major = Number.isFinite(amount) && amount > 0 ? amount : null;
+  const minor = Number(tx.centAmount);
+  if (!(Number.isFinite(minor) && minor > 0)) return major;
+  const readings = (action === 'deposit_usdc' ? [100, 1e6] : [100]).map((unit) => minor / unit);
+  if (major !== null) return readings.find((r) => Math.abs(r - major) <= major * 0.01) ?? major;
+  if (action !== 'deposit_usdc') return readings[0];
+  // The two readings are 10,000 apart, so at most one is within a hundredfold of what was
+  // expected: an overpayment or a shortfall still reads, and is judged as either later.
+  const near = readings.filter((r) => r >= expected / 100 && r <= expected * 100);
+  return near.length === 1 ? near[0] : null;
 }
 
 /** Our Brails state on the withdrawal row (`provider_metadata.brails`). */
@@ -108,11 +125,119 @@ function without(brails: BrailsMeta, key: 'payoutId' | 'settledAs', value: strin
 }
 
 /**
+ * Stop a withdrawal for a person to settle: the money is at Brails, the payout cannot go on
+ * automatically, and nothing says it has failed. The claim is let go (from `from`) and `parked`
+ * keeps every payout path off it, so it no longer churns. The admins are emailed at once
+ * (alertParked) and it appears on the admin page's stuck list, where it is marked paid or failed
+ * by hand. Its finding becomes `parked`, replacing any earlier one: the money did reach Brails.
+ */
+async function parkForReview(rowId: string, orderId: string, reason: string, from: 'starting' | null): Promise<Outcome> {
+  const parked = await updateBrailsMeta(rowId, (b) =>
+    (b.payoutId ?? null) === from
+      ? {
+          ...omit(b, 'payoutId', 'retryAt', 'needsReview', 'corridorDownAt', 'checkOnly', 'payoutStartedAt'),
+          parked: reason,
+          parkedAt: new Date().toISOString(),
+          uncreditedFinding: 'parked',
+        }
+      : null,
+  );
+  if (!parked) return { ok: true, note: 'claim moved on' };
+  console.error(`[Brails] NEEDS REVIEW ${orderId} parked for an admin: ${reason}`);
+  await alertParked(rowId, orderId, reason);
+  return { ok: true, note: `parked for review: ${reason}` };
+}
+
+const parkedKey = (id: string) => `brails-parked:${id}`;
+
+/**
+ * Email the admins about a parked withdrawal, once (`brails-parked:<id>`, apart from the
+ * uncredited alert, which may have gone out earlier about something else). It also makes sure the
+ * uncredited key exists, which is what puts the row on the admin page's stuck list. Never throws.
+ */
+async function alertParked(rowId: string, orderId: string, reason: string): Promise<void> {
+  try {
+    const now = new Date().toISOString();
+    const { data: claimed } = await supabaseAdmin
+      .from('ops_alert_log')
+      .upsert({ key: parkedKey(rowId), last_sent_at: now }, { onConflict: 'key', ignoreDuplicates: true })
+      .select('key');
+    if (!claimed?.length) return;
+
+    const { data: w } = await supabaseAdmin
+      .from('withdrawals')
+      .select('user_id, amount_usdc, fiat_currency, tx_hash, created_at, provider_metadata')
+      .eq('id', rowId)
+      .maybeSingle();
+    const meta = (w?.provider_metadata ?? {}) as { network?: string; deposit_address?: string; deposit_memo?: string };
+    const { data: user } = w ? await supabaseAdmin.from('users').select('email').eq('id', w.user_id).maybeSingle() : { data: null };
+    const { sendUncreditedDepositAlert } = await import('@/lib/email/admin-alerts');
+    const delivered = await sendUncreditedDepositAlert({
+      orderId,
+      userEmail: user?.email ?? null,
+      amountUsdc: Number(w?.amount_usdc ?? 0),
+      fiatCurrency: w?.fiat_currency ?? null,
+      chain: (meta.network ?? '').toLowerCase() || 'unknown',
+      txHash: w?.tx_hash ?? '',
+      depositAddress: meta.deposit_address ?? null,
+      expectedMemo: meta.deposit_memo ?? null,
+      memoOnLedger: null,
+      finding: 'parked',
+      reason,
+      createdAt: w?.created_at ?? now,
+    });
+    if (!delivered) {
+      // Given back: resendParkedAlerts tries again on the next scan.
+      await supabaseAdmin.from('ops_alert_log').delete().eq('key', parkedKey(rowId));
+      return;
+    }
+    await supabaseAdmin
+      .from('ops_alert_log')
+      .upsert({ key: `${STUCK_ALERT_PREFIX}${rowId}`, last_sent_at: now }, { onConflict: 'key', ignoreDuplicates: true });
+  } catch (err) {
+    console.error(`[Brails] ${orderId}: could not email the admins about parking it:`, err);
+  }
+}
+
+/**
+ * Send again any parked withdrawal's email that did not go out. A query of its own, over every
+ * parked row whatever its age: parked rows stay processing until an admin settles them, so a
+ * newest-first window shared with other rows would one day leave an old one out for good.
+ */
+async function resendParkedAlerts(stopAt: number): Promise<void> {
+  const { data: parked } = await supabaseAdmin
+    .from('withdrawals')
+    .select('id, provider_order_id, provider_metadata')
+    .eq('provider', 'brails')
+    .eq('status', 'processing')
+    .not('provider_metadata->brails->>parked', 'is', null)
+    .limit(KEYS_PER_PARKED_LOOKUP);
+  if (!parked?.length) return;
+  const { data: sent } = await supabaseAdmin
+    .from('ops_alert_log')
+    .select('key')
+    .in('key', parked.map((w) => parkedKey(w.id)));
+  const done = new Set((sent ?? []).map((r) => r.key));
+  for (const w of parked) {
+    if (Date.now() > stopAt) return;
+    if (done.has(parkedKey(w.id))) continue;
+    await alertParked(w.id, w.provider_order_id ?? w.id, String(brailsOf(w).parked));
+  }
+}
+
+/** Parked rows looked at per scan: few by nature, and their keys must fit in one URL. */
+const KEYS_PER_PARKED_LOOKUP = 50;
+
+/**
  * Fail a withdrawal whose payout will not be made, with the payout claim already held: the
  * withdrawal is marked failed and the amount recorded as owed to the user. If that cannot be
  * recorded, the claim is given back so a retry can, rather than leaving the debt unwritten.
  */
 async function failUnpaid(rowId: string, orderId: string, reason: string): Promise<Outcome> {
+  // Failed as ever, refund left to an admin; who needs to know the USDC is now USD at Brails.
+  const { data: row } = await supabaseAdmin.from('withdrawals').select('provider_metadata').eq('id', rowId).maybeSingle();
+  const swappedUsd = row ? Number(brailsOf(row).swappedUsd) : 0;
+  if (swappedUsd > 0) reason = `${reason} (its USDC was already swapped to ${swappedUsd} USD at Brails)`;
   const { error } = await supabaseAdmin.rpc('finalize_withdrawal_failed', {
     p_paycrest_order_id: orderId,
     p_reason: reason,
@@ -137,10 +262,8 @@ export async function onBrailsDeposit(data: BrailsEventData): Promise<Outcome> {
     return { ok: false, note: `deposit ${data.id} is ${tx.status}, not success`, retry: true };
   }
   const hash = (tx.hash ?? data.hash ?? '').toLowerCase();
-  const received = usdOf(tx);
-  if (!hash || received === null) {
-    return { ok: false, note: `deposit ${data.id} has no hash or amount`, retry: false };
-  }
+  if (!hash) return { ok: false, note: `deposit ${data.id} has no hash`, retry: false };
+  const stated = `${tx.amount ?? `${tx.centAmount ?? '?'} minor`}`;
 
   const { data: candidates } = await supabaseAdmin
     .from('withdrawals')
@@ -152,7 +275,7 @@ export async function onBrailsDeposit(data: BrailsEventData): Promise<Outcome> {
     // The browser saves the hash after its transfer confirms, and this can arrive first.
     // Brails retries a failed delivery; reconcileBrailsDeposits is the backstop after that.
     console.error(
-      `[Brails] UNMATCHED DEPOSIT ${hash}: ${received} USD (tx ${data.id}) — no Brails withdrawal ` +
+      `[Brails] UNMATCHED DEPOSIT ${hash}: ${stated} (tx ${data.id}) — no Brails withdrawal ` +
         `carries this hash yet.`,
     );
     return { ok: false, note: `no withdrawal for ${hash}`, retry: true };
@@ -176,7 +299,7 @@ export async function onBrailsDeposit(data: BrailsEventData): Promise<Outcome> {
   });
   if (matching.length !== 1) {
     console.error(
-      `[Brails] NEEDS REVIEW deposit ${hash} (tx ${data.id}, ${received} USD at ${arrivedAt || '?'}): ` +
+      `[Brails] NEEDS REVIEW deposit ${hash} (tx ${data.id}, ${stated} at ${arrivedAt || '?'}): ` +
         `${matching.length === 0 ? 'no withdrawal with this hash expects it there' : 'several withdrawals claim it'}. ` +
         `Orders: ${candidates.map((c) => c.provider_order_id).join(', ')}.`,
     );
@@ -187,21 +310,31 @@ export async function onBrailsDeposit(data: BrailsEventData): Promise<Outcome> {
   if (!w.provider_order_id) return { ok: false, note: `withdrawal ${w.id} has no order reference`, retry: false };
   const orderId = w.provider_order_id;
 
-  const { payoutId } = brailsOf(w);
+  const { payoutId, parked } = brailsOf(w);
   if (payoutId) return { ok: true, note: `payout ${payoutId} already started` };
+  if (parked) return { ok: true, note: `parked for review: ${String(parked)}` };
   if (w.status !== 'processing') return { ok: true, note: `withdrawal is ${w.status}` };
 
-  const depositFacts = { depositId: data.id, depositHash: hash, receivedUsd: received };
+  // Whether it arrived as USDC or USD decides whether it is swapped: never guessed.
+  const depositAction = (tx.action ?? data.action)?.toLowerCase();
+  if (!depositAction) {
+    return parkForReview(w.id, orderId, `deposit ${data.id} does not say whether it is USDC or USD`, null);
+  }
+  const expected = Number(w.amount_usdc);
+  const received = depositAmount(tx, depositAction, expected);
+  if (received === null) {
+    return parkForReview(w.id, orderId, `deposit ${data.id} states ${stated}, which cannot be read as an amount`, null);
+  }
+  const depositFacts = { depositId: data.id, depositHash: hash, receivedUsd: received, depositAction };
   const inst = parseBrailsInstitution(w.institution_code);
   const bank = openBeneficiary(w.pending_beneficiary);
-  const expected = Number(w.amount_usdc);
   // Not payable as it stands: no corridor or beneficiary to pay, or far less arrived than the
   // withdrawal was for. The money is at Brails either way, so the withdrawal fails and the
   // amount is recorded as owed.
   if (!inst || !bank || received < expected * 0.99) {
     const unpayable = !inst || !bank ? 'missing corridor or beneficiary' : `received ${received} USD, expected ${expected}`;
     console.error(`[Brails] NEEDS REVIEW ${orderId} cannot be paid: ${unpayable}.`);
-    const claimed = await updateBrailsMeta(w.id, (b) => (b.payoutId ? null : { ...b, ...depositFacts, payoutId: 'starting' }));
+    const claimed = await updateBrailsMeta(w.id, (b) => (b.payoutId || b.parked ? null : { ...b, ...depositFacts, payoutId: 'starting' }));
     if (!claimed) return { ok: true, note: 'payout already being started' };
     return failUnpaid(w.id, orderId, `Brails deposit not payable: ${unpayable}`);
   }
@@ -278,11 +411,13 @@ async function attemptPayout(
 
   // Claim the payout before making it, so two deliveries of the same event cannot both pass —
   // a read-then-write check here is how a payout gets made twice.
-  const claimed = await updateBrailsMeta(w.id, (b) =>
-    (b.payoutId ?? null) === claimFrom
-      ? { ...b, ...facts, payoutId: 'starting', payoutStartedAt: new Date().toISOString() }
-      : null,
-  );
+  // The state as claimed, not as read before: another delivery may have swapped in between.
+  let brailsNow: BrailsMeta = {};
+  const claimed = await updateBrailsMeta(w.id, (b) => {
+    if ((b.payoutId ?? null) !== claimFrom || b.parked) return null;
+    brailsNow = { ...b, ...facts, payoutId: 'starting', payoutStartedAt: new Date().toISOString() };
+    return brailsNow;
+  });
   if (!claimed) return { ok: true, note: 'payout already being started' };
   const release = () => updateBrailsMeta(w.id, (b) => without(b, 'payoutId', 'starting'));
 
@@ -291,16 +426,17 @@ async function attemptPayout(
   // Until sendPayout is called nothing can have been paid, so any failure before it is safe to
   // retry. After it, only a clear refusal is a final answer.
   let sending = false;
+  let swapped = false;
   try {
     // Saved first: the payout API takes a beneficiary by id. Our order reference ties the
     // beneficiary and the payout to this withdrawal on Brails' side. A retry reuses the one
     // already saved rather than making a second.
-    let beneficiaryId = brailsOf(w).beneficiaryId as string | undefined;
+    let beneficiaryId = brailsNow.beneficiaryId as string | undefined;
     if (!beneficiaryId) {
       // A call that timed out may still have saved one, and a second under the same reference
       // could be refused as a duplicate, failing a withdrawal that can be paid. So each try
       // after the first gets its own reference; an orphaned beneficiary costs nothing.
-      const tries = Number(brailsOf(w).beneficiaryTries ?? 0);
+      const tries = Number(brailsNow.beneficiaryTries ?? 0);
       await updateBrailsMeta(w.id, (b) => (b.payoutId === 'starting' ? { ...b, beneficiaryTries: tries + 1 } : null));
       const beneficiary = await getBrailsClient().createBeneficiary({
         reference: tries ? `${orderId}-${tries}` : orderId,
@@ -334,7 +470,15 @@ async function attemptPayout(
       beneficiaryId = beneficiary.id;
       await updateBrailsMeta(w.id, (b) => (b.payoutId === 'starting' ? { ...b, beneficiaryId } : null));
     }
-    quote = await quoteToFit(payUsd, received, w.fiat_currency, inst.country);
+    // All that arrived is swapped: a corridor fee the user sent on top is part of the budget.
+    const swap = await swapToUsd(w.id, orderId, received, brailsNow);
+    swapped = swap.swapped;
+    const usd = swap.usd;
+    // The same 1% a deposit has always been allowed to fall short by (see onBrailsDeposit).
+    if (usd < Number(w.amount_usdc) * 0.99) {
+      throw new SwapError(`${orderId}: swap gave ${usd} USD for a ${w.amount_usdc} USDC withdrawal — needs review`, { review: true });
+    }
+    quote = await quoteToFit(Math.min(payUsd, usd), usd, w.fiat_currency, inst.country);
     sending = true;
     payout = await getBrailsClient().sendPayout({
       reference: orderId,
@@ -347,6 +491,14 @@ async function attemptPayout(
   } catch (err) {
     const httpStatus = (err as { status?: number }).status ?? 0;
     const message = (err as Error).message;
+
+    if (err instanceof SwapError) {
+      // Only our own wallets were touched, so the withdrawal is not failed. Brails merely
+      // unavailable: held and tried again. Anything else: parked.
+      // Our own side (key, IP whitelist, rate limit): held like any call of ours, until fixed.
+      if ([401, 403, 429].includes(httpStatus)) return holdRetry(w.id, orderId, message, httpStatus);
+      return err.review ? parkForReview(w.id, orderId, message, 'starting') : holdSwap(w.id, orderId, message, httpStatus);
+    }
     const ours = [401, 403, 429].includes(httpStatus);
     const refused = httpStatus >= 400 && httpStatus < 500 && !ours;
     // Only Brails answering 5xx, or not answering in time, says the corridor is down; any other
@@ -379,6 +531,11 @@ async function attemptPayout(
         console.log(`[Brails] ${orderId}: payout ${existing.id} already exists — recorded instead of failing.`);
         return { ok: true, note: `payout ${existing.id} already exists` };
       }
+    }
+    if (refused && sending && swapped && /insufficient (usd |wallet )?(balance|funds)/i.test(message)) {
+      // Swapped, yet the USD wallet is short: the credit has not landed yet, or came in under
+      // the assumed 1:1. Held and tried again; parked if it does not clear.
+      return holdSwap(w.id, orderId, message, httpStatus);
     }
     if (refused && sending && notReadyYet(message)) {
       // Refused because something on Brails' side was not set up yet, not because the payout
@@ -427,6 +584,128 @@ async function attemptPayout(
       `(${redactEmail(customerEmail)}), status ${payout.status}`,
   );
   return { ok: true, note: `payout ${payout.id} ${payout.status}` };
+}
+
+/** Brails gave no answer, a 5xx or a rate limit: nothing said, so the same step can be tried again. */
+function unavailable(status: number): boolean {
+  return status === 0 || status === 429 || status >= 500;
+}
+
+/**
+ * A swap that did not complete. Only our own wallets were touched, so the withdrawal is held or
+ * parked, never failed. `review` is
+ * false only when Brails was merely unavailable (no answer, 5xx, rate limited).
+ */
+class SwapError extends Error {
+  readonly status: number;
+  readonly review: boolean;
+  constructor(message: string, opts: { status?: number; review?: boolean } = {}) {
+    super(message);
+    this.name = 'SwapError';
+    this.status = opts.status ?? 0;
+    this.review = opts.review ?? true;
+  }
+}
+
+/**
+ * Swap what arrived from USDC into USD, once per withdrawal, and return the USD it gave.
+ *
+ * Since Brails' stablecoin wallet update (30 November 2026) deposits stay in the USDC wallet and
+ * payouts can only be drawn from the USD wallet (Brails, 11 December 2026). Two calls, made in
+ * the same step as the payout, so the user waits no longer than before. A deposit that arrived
+ * as USD (`deposit_usd`) is not swapped; one whose kind was never recorded is asked of Brails.
+ *
+ * The wallet is shared, so a second swap would take USDC another withdrawal is waiting on. So
+ * each step is recorded before it is taken, and a retry finalizes the quote it already has. A
+ * refusal of that quote, even "expired", could follow a finalize that went through unanswered,
+ * so it is parked for a person to check rather than replaced.
+ *
+ * The USD credited is what Brails states (cents or dollars, whichever lands within 50–101% of the
+ * USDC), or 1:1 when it states nothing, since only the quote id is documented. A stated amount
+ * neither can be is recorded (`swapStated`) and the withdrawal parked. Whether the USD is enough
+ * is judged once, by the caller, against the withdrawal: the same 1% a USD deposit always had.
+ */
+async function swapToUsd(
+  rowId: string,
+  orderId: string,
+  usdc: number,
+  brails: BrailsMeta,
+): Promise<{ usd: number; swapped: boolean }> {
+  const client = getBrailsClient();
+  const save = async (patch: BrailsMeta, step: string) => {
+    const saved = await updateBrailsMeta(rowId, (b) => (b.payoutId === 'starting' ? { ...b, ...patch } : null));
+    if (!saved) throw new SwapError(`${orderId}: could not record the swap (${step})`);
+  };
+
+  try {
+    let action = typeof brails.depositAction === 'string' ? brails.depositAction : undefined;
+    if (!action) {
+      if (typeof brails.depositId !== 'string') throw new SwapError(`${orderId}: no deposit to tell USDC from USD`);
+      action = (await client.getTransaction(brails.depositId)).action?.toLowerCase();
+      if (!action) throw new SwapError(`${orderId}: deposit ${brails.depositId} does not say whether it is USDC or USD`);
+      await save({ depositAction: action }, 'deposit kind');
+    }
+    if (action !== 'deposit_usdc') return { usd: usdc, swapped: false };
+
+    const swapped = Number(brails.swappedUsd);
+    if (swapped > 0) return { usd: swapped, swapped: true };
+    if (brails.swapStated != null) throw new SwapError(`${orderId}: swap stated ${String(brails.swapStated)} USD`);
+
+    const cents = Math.floor(usdc * 100 + 1e-9);
+    /** Cents credited per Brails' statement; undefined when it states none. */
+    const credited = async (stated: unknown): Promise<number | undefined> => {
+      if (stated == null || stated === '') return undefined;
+      const n = Number(stated);
+      // Only which unit it is in: whether it is enough is judged once, against the withdrawal.
+      const plausible = (c: number) => c >= cents * 0.5 && c <= cents * 1.01;
+      if (plausible(n)) return n;
+      if (plausible(Math.round(n * 100))) return Math.round(n * 100);
+      await save({ swapStated: String(stated) }, 'stated amount');
+      throw new SwapError(`${orderId}: swap of ${cents}¢ USDC stated ${String(stated)} USD`);
+    };
+
+    const storedQuote = typeof brails.swapQuoteId === 'string' ? brails.swapQuoteId : null;
+    let quotedCents = Number(brails.swapQuoteCents) || undefined;
+    let done: BrailsSwapQuote | null = null;
+
+    if (storedQuote) {
+      const quoteId = storedQuote;
+      try {
+        done = await client.finalizeSwap(quoteId);
+      } catch (err) {
+        const message = (err as Error).message;
+        if (/already (been )?(finali[sz]ed|completed|processed)/i.test(message)) done = { id: quoteId };
+        else {
+          const status = (err as { status?: number }).status ?? 0;
+          // No clear answer: try the same quote again later. Any refusal, "expired" too, may
+          // follow a finalize that went through unanswered, so a person checks before a second.
+          if (unavailable(status)) throw err;
+          throw new SwapError(`swap quote ${quoteId} refused (${message}); check on Brails whether it settled`, { status });
+        }
+      }
+    }
+    if (!done) {
+      // Counted before the call: one that times out after Brails made the quote leaves its
+      // reference taken, so the next try needs its own.
+      const tries = Number(brails.swapTries ?? 0);
+      await save({ swapTries: tries + 1 }, 'try');
+      const quote = await client.initializeSwap({ cents, reference: tries ? `${orderId}-swap-${tries}` : `${orderId}-swap` });
+      quotedCents = await credited(quote.targetAmount);
+      await save({ swapQuoteId: quote.id, swapQuoteCents: quotedCents }, 'quote');
+      done = await client.finalizeSwap(quote.id);
+    }
+
+    const usd = ((await credited(done.targetAmount)) ?? quotedCents ?? cents) / 100;
+    // Holds spent waiting on the swap do not count against waiting for its credit.
+    await save({ swappedUsd: usd, swappedAt: new Date().toISOString(), swapHolds: 0 }, 'result');
+    // The whole answer, until Brails documents what a swap returns.
+    console.log(`[Brails] ${orderId}: swapped ${cents / 100} USDC to ${usd} USD. Brails said: ${JSON.stringify(done)}`);
+    return { usd, swapped: true };
+  } catch (err) {
+    if (err instanceof SwapError) throw err;
+    const status = (err as { status?: number }).status ?? 0;
+    throw new SwapError(`USDC to USD swap failed: ${(err as Error).message}`, { status, review: !unavailable(status) });
+  }
 }
 
 /**
@@ -488,10 +767,10 @@ async function scheduleRetry(
 }
 
 /**
- * Our own side failed during a retry (bad key, IP not whitelisted, rate limited): nothing about
- * the corridor or the payout, so it uses up no attempt — counting it would end in refunding a
- * withdrawal that could be paid. Tried again in five minutes; a key or IP problem is flagged,
- * since it will not clear on its own.
+ * Our own side failed (bad key, IP not whitelisted, rate limited), on a payout retry or on a
+ * swap: nothing about the corridor or the payout, so it uses up no attempt — counting it would
+ * end in failing a withdrawal that could be paid. Tried again in five minutes; a key or IP
+ * problem is flagged, since it will not clear on its own.
  */
 async function holdRetry(rowId: string, orderId: string, reason: string, httpStatus: number): Promise<Outcome> {
   await updateBrailsMeta(rowId, (b) =>
@@ -500,13 +779,43 @@ async function holdRetry(rowId: string, orderId: string, reason: string, httpSta
           ...b,
           payoutId: 'retrying',
           retryAt: new Date(Date.now() + 5 * 60_000).toISOString(),
-          lastPayoutError: `${httpStatus}: ${reason}`,
+          lastPayoutError: `${httpStatus || 'no response'}: ${reason}`,
           ...(httpStatus === 429 ? {} : { needsReview: true }),
         }
       : null,
   );
-  console.error(`[Brails] Payout for ${orderId} held by our own side (${httpStatus}: ${reason}). Trying again in 5 min.`);
-  return { ok: false, note: `held (${httpStatus}) — will retry`, retry: false };
+  console.error(`[Brails] Payout for ${orderId} held (${httpStatus || 'no response'}: ${reason}). Trying again in 5 min.`);
+  return { ok: false, note: `held (${httpStatus || 'no response'}) — will retry`, retry: false };
+}
+
+/** Swap holds before a withdrawal is parked: half an hour at five minutes each. */
+const MAX_SWAP_HOLDS = 6;
+
+/**
+ * Held because the swap, or the USD it should have credited, is not there yet. Uses up no payout
+ * attempt, but is counted (`swapHolds`): past MAX_SWAP_HOLDS it is parked for an admin rather
+ * than retried for ever with nobody told.
+ */
+async function holdSwap(rowId: string, orderId: string, reason: string, httpStatus: number): Promise<Outcome> {
+  let holds = 0;
+  const held = await updateBrailsMeta(rowId, (b) => {
+    if (b.payoutId !== 'starting') return null;
+    holds = Number(b.swapHolds ?? 0) + 1;
+    if (holds > MAX_SWAP_HOLDS) return null;
+    return {
+      ...b,
+      payoutId: 'retrying',
+      retryAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      lastPayoutError: `${httpStatus || 'no response'}: ${reason}`,
+      swapHolds: holds,
+    };
+  });
+  if (held) {
+    console.error(`[Brails] Payout for ${orderId} waits on its swap (${httpStatus || 'no response'}: ${reason}). Hold ${holds} of ${MAX_SWAP_HOLDS}.`);
+    return { ok: false, note: `swap held (${holds}) — will retry`, retry: false };
+  }
+  if (holds > MAX_SWAP_HOLDS) return parkForReview(rowId, orderId, `swap still failing after ${MAX_SWAP_HOLDS} tries: ${reason}`, 'starting');
+  return { ok: true, note: 'payout claim moved on' };
 }
 
 /**
@@ -832,6 +1141,7 @@ export async function alertUncreditedBrailsDeposits(stopAt = Date.now() + 20_000
   if (Date.now() > stopAt) return [];
   const { claimAlertSlot } = await import('@/lib/ops/alert-cooldown');
   if (!(await claimAlertSlot('brails-uncredited-scan', SCAN_EVERY_MS))) return [];
+  await resendParkedAlerts(stopAt);
 
   const now = Date.now();
   const { data: rows } = await supabaseAdmin
@@ -848,7 +1158,7 @@ export async function alertUncreditedBrailsDeposits(stopAt = Date.now() + 20_000
     .limit(50);
   if (!rows?.length) return [];
 
-  const sentKey = (id: string) => `brails-uncredited:${id}`;
+  const sentKey = (id: string) => `${STUCK_ALERT_PREFIX}${id}`;
   const seenKey = (id: string) => `brails-uncredited-seen:${id}`;
   const { data: logged } = await supabaseAdmin
     .from('ops_alert_log')
@@ -867,11 +1177,13 @@ export async function alertUncreditedBrailsDeposits(stopAt = Date.now() + 20_000
       network?: string;
       deposit_address?: string;
       deposit_memo?: string;
-      brails?: { retryAt?: string; corridorDownAt?: string; needsReview?: boolean };
+      brails?: { retryAt?: string; corridorDownAt?: string; needsReview?: boolean; parked?: string };
     };
+    const orderId = w.provider_order_id ?? w.id;
+    // Parked: its own email (alertParked, resendParkedAlerts), never this one.
+    if (meta.brails?.parked) continue;
     // On the retry schedule, or already listed for review by reconcileBrailsPayouts.
     if (meta.brails?.retryAt || meta.brails?.corridorDownAt || meta.brails?.needsReview) continue;
-    const orderId = w.provider_order_id ?? w.id;
     try {
       // `undefined` when Brails could not be asked: nothing is known, so nothing is said.
       const deposits = await getBrailsClient().findDepositsByHash(hash).catch(() => undefined);
@@ -956,6 +1268,7 @@ export async function reconcileBrailsDeposits(stopAt = Date.now() + 60_000): Pro
     .eq('status', 'processing')
     .not('tx_hash', 'is', null)
     .is('provider_metadata->brails->>payoutId', null)
+    .is('provider_metadata->brails->>parked', null)
     .lt('created_at', new Date(now - 5 * 60_000).toISOString())
     // A week, not a day: a deposit matched late is still a payout, where unmatched it sits at
     // Brails with nothing to tell anyone it is there. Newest first, so hashes that will never
@@ -971,7 +1284,7 @@ export async function reconcileBrailsDeposits(stopAt = Date.now() + 60_000): Pro
       const deposit = await getBrailsClient().findDepositByHash(w.tx_hash!);
       if (!deposit) continue;
       // Brails' transaction record carries no hash; the one it was found by is the one to match.
-      const outcome = await onBrailsDeposit({ id: deposit.id, hash: w.tx_hash! });
+      const outcome = await onBrailsDeposit({ id: deposit.id, action: deposit.action, hash: w.tx_hash! });
       if (outcome.ok) started++;
       console.log(`[Reconcile Brails] ${w.provider_order_id}: ${outcome.note}`);
     } catch (e) {

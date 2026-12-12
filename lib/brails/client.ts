@@ -2,7 +2,7 @@
  * Brails API client (https://docs.brails.com).
  *
  * Covers what Sendzz uses Brails for: payouts in corridors Bitnob does not serve, funded by
- * USDC the user sends to their Brails deposit address.
+ * USDC the user sends to their Brails deposit address and swapped to USD before each payout.
  *
  * Two API versions are in play and both are live: fiat (wallets, rates, bank lists, payouts,
  * transactions) is v2, stablecoin deposit addresses and sends are v1. Same key for both.
@@ -82,6 +82,13 @@ export interface BrailsQuote {
   rate: number;
   fee: number;
   expiresAt: string;
+}
+
+/** A swap quote. Only `id` is documented; the amounts are read if present. */
+export interface BrailsSwapQuote {
+  id: string;
+  /** USD credited, when Brails states it: cents, or dollars (both are accepted). */
+  targetAmount?: number | string;
 }
 
 export interface BrailsTransaction {
@@ -281,23 +288,45 @@ class BrailsClient {
     });
   }
 
+  // ── Swaps (v2) ─────────────────────────────────────────────────────────────
+
+  /**
+   * Quote a USDC → USD swap in our own wallets. Since Brails' stablecoin wallet update (30
+   * November 2026) deposits stay USDC, and payouts can only be drawn from the USD wallet, so
+   * every payout swaps what arrived first. `cents` is USDC in minor units (10000 = 100 USDC).
+   */
+  initializeSwap(params: { cents: number; reference: string }): Promise<BrailsSwapQuote> {
+    return this.request<BrailsSwapQuote>('v2', '/wallets/initialize-swap', {
+      method: 'POST',
+      body: { sourceCurrency: 'USDC', targetCurrency: 'USD', amount: params.cents, reference: params.reference },
+    });
+  }
+
+  /** Carry out a swap quote: the USD wallet is credited. */
+  finalizeSwap(quoteId: string): Promise<BrailsSwapQuote> {
+    return this.request<BrailsSwapQuote>('v2', '/wallets/finalize-swap', { method: 'POST', body: { quoteId } });
+  }
+
   // ── Transactions ───────────────────────────────────────────────────────────
 
   /**
-   * The successful USD deposit carrying this on-chain hash, if Brails has one — so a deposit
-   * whose webhook found no withdrawal can still be matched later.
+   * The successful stablecoin deposit carrying this on-chain hash, if Brails has one — so a
+   * deposit whose webhook found no withdrawal can still be matched later.
    */
   async findDepositByHash(hash: string): Promise<BrailsTransaction | null> {
     return (await this.findDepositsByHash(hash)).find((t) => t.status?.toLowerCase() === 'success') ?? null;
   }
 
-  /** Every USD deposit Brails has for this on-chain hash, in whatever state. */
+  /**
+   * Every stablecoin deposit Brails has for this on-chain hash, in whatever state: `DEPOSIT_USDC`
+   * since 30 November 2026, `DEPOSIT_USD` for those converted before.
+   */
   async findDepositsByHash(hash: string): Promise<BrailsTransaction[]> {
     const res = await this.request<{ transactions?: BrailsTransaction[] }>(
       'v2',
       `/transactions?limit=10&q=${encodeURIComponent(hash)}`,
     );
-    return (res.transactions ?? []).filter((t) => t.action?.toUpperCase() === 'DEPOSIT_USD');
+    return (res.transactions ?? []).filter((t) => isStablecoinDeposit(t.action));
   }
 
   /**
@@ -335,6 +364,12 @@ class BrailsClient {
   getTransaction(id: string): Promise<BrailsTransaction> {
     return this.request<BrailsTransaction>('v1', `/transactions/${encodeURIComponent(id)}`);
   }
+}
+
+/** A USDC deposit to one of our addresses, converted (`deposit_usd`) or not (`deposit_usdc`). */
+export function isStablecoinDeposit(action: string | undefined): boolean {
+  const a = action?.toLowerCase();
+  return a === 'deposit_usdc' || a === 'deposit_usd';
 }
 
 let clientInstance: BrailsClient | null = null;
